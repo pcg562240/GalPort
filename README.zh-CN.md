@@ -40,3 +40,7 @@ python -B examples/smoke.py
 | 贡献通用经验 | [贡献指南](CONTRIBUTING.md) · [回流约定](docs/RETRO_GROWTH_PROTOCOL.md) |
 
 原盘和玩家存档不放入仓库；原版资源不进入公开包。每个引擎都需要真实的项目适配与测试。初始化成功、合成回归、真机运行、正式发布是不同结论。
+
+## 友情链接
+
+[LINUX DO](https://linux.do/)

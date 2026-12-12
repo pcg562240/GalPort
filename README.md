@@ -62,3 +62,7 @@ program. For the native host checks see [Setup](docs/SETUP.md).
 For local, authorized inputs only. Use a standard, accessible executable or an
 authorized engine/data interface. Do not include commercial resources in
 issues, builds or example projects.
+
+## Friendly Links
+
+[LINUX DO](https://linux.do/)
