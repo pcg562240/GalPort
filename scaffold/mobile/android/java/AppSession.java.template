@@ -1,0 +1,137 @@
+package __ANDROID_PACKAGE__;
+
+import android.content.Context;
+import java.io.Closeable;
+import java.io.File;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
+
+/**
+ * Cross-process file lock & asynchronous quiescence owner preventing concurrent imports,
+ * save restores, or re-launches until both present and guest threads have truly stopped (v2.1.2 / T03).
+ */
+final class AppSession implements Closeable {
+    interface QuiescenceProbe {
+        boolean isQuiescent();
+    }
+
+    private final RandomAccessFile file;
+    private final FileLock lock;
+    private volatile boolean closed;
+    private volatile boolean pendingStop;
+    private boolean reaperStarted;
+    private static boolean leased;
+    private static boolean stopping;
+
+    private AppSession(RandomAccessFile file, FileLock lock) {
+        this.file = file;
+        this.lock = lock;
+    }
+
+    static synchronized boolean isStoppingSession() {
+        return leased && stopping;
+    }
+
+    static synchronized boolean isLocked(Context context) {
+        if (leased) return true;
+        try (AppSession probe = acquire(context)) {
+            return probe == null;
+        } catch (IOException ex) {
+            return true;
+        }
+    }
+
+    static synchronized AppSession acquire(Context context) throws IOException {
+        if (leased) {
+            if (stopping) {
+                throw new IOException("上一局游戏正在后台完成退出与存档收尾，请稍候再试。");
+            }
+            throw new IOException("已有操作正在进行，请稍后重试。");
+        }
+        RandomAccessFile f = new RandomAccessFile(new File(context.getFilesDir(), ".game-session"), "rw");
+        try {
+            FileLock l = f.getChannel().tryLock();
+            if (l != null) {
+                leased = true;
+                stopping = false;
+                return new AppSession(f, l);
+            }
+        } catch (OverlappingFileLockException ignored) {
+        } catch (IOException | RuntimeException e) {
+            f.close();
+            throw e;
+        }
+        f.close();
+        throw new IOException("游戏或其他导入/备份操作仍在运行，请先退出游戏后重试。");
+    }
+
+    boolean isClosed() {
+        return closed;
+    }
+
+    boolean isStopping() {
+        return pendingStop && !closed;
+    }
+
+    void releaseWhenQuiescent(final QuiescenceProbe probe, final long pollIntervalMs) {
+        synchronized (AppSession.class) {
+            if (closed) return;
+            if (probe != null && probe.isQuiescent()) {
+                close();
+                return;
+            }
+            pendingStop = true;
+            stopping = true;
+            if (reaperStarted || probe == null) return;
+            reaperStarted = true;
+        }
+        final long sleepMs = Math.max(25L, pollIntervalMs);
+        Thread reaper = new Thread(() -> {
+            while (!closed) {
+                boolean ready = false;
+                try {
+                    ready = probe.isQuiescent();
+                } catch (Throwable ignored) {}
+                if (ready) {
+                    close();
+                    return;
+                }
+                try {
+                    Thread.sleep(sleepMs);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }, "GalportSessionReaper");
+        reaper.setDaemon(true);
+        reaper.start();
+    }
+
+    @Override
+    public void close() {
+        synchronized (AppSession.class) {
+            if (closed) return;
+            closed = true;
+            pendingStop = false;
+            try {
+                if (file.getChannel().isOpen() && lock.isValid()) {
+                    lock.release();
+                }
+            } catch (IOException ignored) {
+            } finally {
+                try {
+                    if (file.getChannel().isOpen()) {
+                        file.close();
+                    }
+                } catch (IOException ignored) {
+                } finally {
+                    stopping = false;
+                    leased = false;
+                }
+            }
+        }
+    }
+}

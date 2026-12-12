@@ -1,0 +1,127 @@
+{
+  "allowed_states": [
+    "proposed",
+    "implemented_in_game",
+    "promoted_to_shared_runtime",
+    "generated_template_verified",
+    "migrated_to_other_games"
+  ],
+  "items": [
+    {
+      "device_verified": "NOT_RUN",
+      "hub_files": [
+        "tools/init_port_project.py",
+        "tools/retro.py",
+        "tools/audit/check_backflow_status.py",
+        "scaffold/templates/test_runtime.template.sh"
+      ],
+      "hub_files_sha256": {
+        "scaffold/templates/test_runtime.template.sh": "edb7eabf8264387317e50d5a2ebe33c391cbd57bcf470b92d093f350b705fefc",
+        "tools/audit/check_backflow_status.py": "040c7ad5f8ddd660609a491d2d42260706512458799fce3dc76c2d01a0d73cde",
+        "tools/init_port_project.py": "f9da1d1b1e9dfb90af3fc09552ea16882f12265daae3a6bfc817bc5684b70fad",
+        "tools/retro.py": "c5939c2f2a0d50602a83e1b29d98df78148690e3ded14bfb023dea33b55951ee"
+      },
+      "id": "portable-setup",
+      "pending_migration_projects": [],
+      "regression_test": "tools/audit/test_hub_workflow.py",
+      "scaffold_version": "2.1.7",
+      "status": "generated_template_verified",
+      "verification_run_ref": "public_host",
+      "verified_platforms": [
+        "darwin-arm64"
+      ]
+    },
+    {
+      "device_verified": "NOT_RUN",
+      "hub_files": [
+        "scaffold/mobile/android/java/GameActivity.java.template",
+        "tools/pcrecomp/runtime/win32hle/gdidc.c"
+      ],
+      "hub_files_sha256": {
+        "scaffold/mobile/android/java/GameActivity.java.template": "7add55508b9e42c3a7e95b62b551d704b27e1a60731923a647c45c696ce2c00e",
+        "tools/pcrecomp/runtime/win32hle/gdidc.c": "65e64432ac5b14499a8baa566d8c6e1d17d6ff5c5d4b91fcdda3962e9a0933e7"
+      },
+      "id": "ui-and-selection",
+      "pending_migration_projects": [],
+      "regression_test": "tools/audit/test_reviewed_fixes.py",
+      "scaffold_version": "2.1.7",
+      "status": "generated_template_verified",
+      "verification_run_ref": "public_host",
+      "verified_platforms": [
+        "darwin-arm64"
+      ]
+    },
+    {
+      "device_verified": "NOT_RUN",
+      "hub_files": [
+        "tools/audit/test_launcher_modes.py",
+        "tools/mobile/sync_mobile_config.py",
+        "tools/audit/check_perf_baseline.py",
+        "scaffold/mobile/ios/GameData.h",
+        "scaffold/mobile/ios/GameData.m.template",
+        "scaffold/mobile/ios/Launcher.m.template",
+        "scaffold/mobile/android/java/DataProfile.java.template",
+        "scaffold/mobile/android/java/GameDataStore.java.template",
+        "scaffold/mobile/android/java/MainActivity.java.template",
+        "scaffold/mobile/android/java/GameActivity.java.template",
+        "scaffold/mobile/android/java/QuickBarMode.java.template"
+      ],
+      "hub_files_sha256": {
+        "scaffold/mobile/android/java/DataProfile.java.template": "9d10b631bc6ea05e8df76fe049e1e32d63c31d42b6b81f63e313db399aab2b83",
+        "scaffold/mobile/android/java/GameActivity.java.template": "7add55508b9e42c3a7e95b62b551d704b27e1a60731923a647c45c696ce2c00e",
+        "scaffold/mobile/android/java/GameDataStore.java.template": "a0284162f60f191ce8169a047d0d4d5c4e997b6313beabf806be5ba3341a5e38",
+        "scaffold/mobile/android/java/MainActivity.java.template": "47e11a258b208f5178dfba933f7a650ac65176b20be82c0641c519428340f547",
+        "scaffold/mobile/android/java/QuickBarMode.java.template": "8f722f416a1ff4541e1a6b18daa28c784492aefee133bc64f88baae08a6be4a8",
+        "scaffold/mobile/ios/GameData.h": "d3ea8e4e2ffb3b15d5a0be1e90f22286b6aef9a7b059df0fd1454e2a6b9b39e4",
+        "scaffold/mobile/ios/GameData.m.template": "eb561183489bfaf12d5c34f76480ca04b6f7db18b3c35a199e1b6f6f8a015465",
+        "scaffold/mobile/ios/Launcher.m.template": "bf0361cd7234190af5978d4cbc35183441330ba95888a1df273497b02159f838",
+        "tools/audit/check_perf_baseline.py": "2aefa8bcda57fec19c450c0228c0eccf43aae141392befc83ce0034b9dc22ce9",
+        "tools/audit/test_launcher_modes.py": "b23e347d883959a494676910fadc67fb61b8cfdb3a4de635c60ea4113590af07",
+        "tools/mobile/sync_mobile_config.py": "177148e3b96b809bcf631e281b444a1c55ae6cffb27be82f2bb8ac6d6b70f553"
+      },
+      "id": "mobile-launcher",
+      "pending_migration_projects": [],
+      "regression_test": "tools/audit/test_launcher_modes.py",
+      "scaffold_version": "2.1.7",
+      "status": "generated_template_verified",
+      "verification_run_ref": "public_host",
+      "verified_platforms": [
+        "darwin-arm64"
+      ]
+    },
+    {
+      "device_verified": "NOT_RUN",
+      "hub_files": [
+        "tools/pcrecomp/tools/lift/lift32.py",
+        "scaffold/tests/fixtures/x86_regression_fixtures.json",
+        "tools/audit/verify_lifted_fixture.py"
+      ],
+      "hub_files_sha256": {
+        "scaffold/tests/fixtures/x86_regression_fixtures.json": "6ab4ff1ee6493a7e6df147d049951049326cc511ee1e89e70cdaccf94415f947",
+        "tools/audit/verify_lifted_fixture.py": "191b01b5598bd94cb59e6b903e6701f7ddbf8b729d0c5008b22cf32934994304",
+        "tools/pcrecomp/tools/lift/lift32.py": "7accbf2222597593d3429f59be4567086616d20f4b6b1b218ff8728afbca80ea"
+      },
+      "id": "translation-fixtures",
+      "pending_migration_projects": [],
+      "regression_test": "tools/audit/verify_lifted_fixture.py",
+      "scaffold_version": "2.1.7",
+      "status": "generated_template_verified",
+      "verification_run_ref": "public_host",
+      "verified_platforms": [
+        "darwin-arm64"
+      ]
+    }
+  ],
+  "scaffold_version": "2.1.7",
+  "schema_version": 2,
+  "shared_runtime_version": "2.1.7",
+  "verification_runs": {
+    "public_host": {
+      "evidence_file": "docs/evidence/public_host.json",
+      "evidence_sha256": "073294981456669e6352da683af19df5cbbeac60d8dca976d5650b57dcff063c",
+      "host_platform": "darwin-arm64",
+      "run_id": "galport-0.1.0-759ac22771a7ce98-darwin-arm64"
+    }
+  },
+  "workspace_digest": "759ac22771a7ce9807b0c4ddcdf9f31fbd46b759eb6df2cd416b6944b8dd44ec"
+}

@@ -1,0 +1,1284 @@
+#import "Archive.h"
+#import <CoreFoundation/CoreFoundation.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <CommonCrypto/CommonCryptor.h>
+#include <zlib.h>
+#if __has_include(<minizip/unzip.h>)
+#import <minizip/ioapi.h>
+#import <minizip/unzip.h>
+#import <minizip/zip.h>
+#elif __has_include("unzip.h")
+#import "ioapi.h"
+#import "unzip.h"
+#import "zip.h"
+#else
+#include "gp_minizip_shim.h"
+#endif
+#include <fcntl.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
+
+/* Matches tools/distribution/build_offline_pack.py AES-256-CTR v1 24-byte header */
+#define GP_PACK_HEADER_BYTES 24u
+static const char kPackKeyMaterial[] = "gp-offline-pack-v1:__GAME_ID__";
+static const char kPackTagDomain[]   = "gp-pak-tag-v1:";
+
+static void derivePackKey32(uint8_t key32[32]) {
+    CC_SHA256(kPackKeyMaterial, (CC_LONG)(sizeof(kPackKeyMaterial) - 1u), key32);
+}
+
+static BOOL verifyEncryptedPackHeaderBytes(const uint8_t hdr[GP_PACK_HEADER_BYTES], uint8_t outKey32[32], uint8_t outNonce12[12]) {
+    uint8_t key32[32];
+    derivePackKey32(key32);
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    CC_SHA256_Update(&ctx, key32, 32);
+    CC_SHA256_Update(&ctx, kPackTagDomain, (CC_LONG)(sizeof(kPackTagDomain) - 1u));
+    CC_SHA256_Update(&ctx, hdr, 12);
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    uint8_t diff = 0;
+    for (int i = 0; i < 12; i++) diff |= (hdr[12 + i] ^ digest[i]);
+    if (diff != 0) return NO;
+    if (outKey32) memcpy(outKey32, key32, 32);
+    if (outNonce12) memcpy(outNonce12, hdr, 12);
+    return YES;
+}
+
+BOOL GPFileHasEncryptedPackHeader(NSURL *url) {
+    uint64_t sz = 0;
+    if (!GPRegularFile(url, &sz) || sz <= GP_PACK_HEADER_BYTES) return NO;
+    int fd = open(url.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return NO;
+    uint8_t hdr[GP_PACK_HEADER_BYTES] = {0};
+    ssize_t n = read(fd, hdr, sizeof hdr);
+    close(fd);
+    return n == (ssize_t)sizeof(hdr) && verifyEncryptedPackHeaderBytes(hdr, NULL, NULL);
+}
+
+typedef struct {
+    int fd;
+    uint64_t logical_size;
+    uint64_t logical_pos;
+    int last_err;
+    CCCryptorRef ecb;
+    uint8_t nonce12[12];
+} GPEncryptedZipStream;
+
+static void gp_ctr_xor_inplace(GPEncryptedZipStream *s, uint64_t offset, uint8_t *buf, size_t len) {
+    uint8_t counters[16 * 256];
+    uint8_t ks[16 * 256];
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t abs_off = offset + pos;
+        uint32_t blk = (uint32_t)(abs_off >> 4);
+        size_t blk_rem = (size_t)(abs_off & 15u);
+        size_t max_bytes = sizeof(ks) - blk_rem;
+        size_t chunk = (len - pos < max_bytes) ? (len - pos) : max_bytes;
+        size_t n_blocks = (blk_rem + chunk + 15u) >> 4;
+        for (size_t i = 0; i < n_blocks; i++) {
+            uint32_t b = blk + (uint32_t)i;
+            uint8_t *c = counters + i * 16u;
+            memcpy(c, s->nonce12, 12);
+            c[12] = (uint8_t)(b >> 24);
+            c[13] = (uint8_t)(b >> 16);
+            c[14] = (uint8_t)(b >> 8);
+            c[15] = (uint8_t)b;
+        }
+        size_t moved = 0;
+        CCCryptorUpdate(s->ecb, counters, n_blocks * 16u, ks, n_blocks * 16u, &moved);
+        const uint8_t *kptr = ks + blk_rem;
+        for (size_t j = 0; j < chunk; j++) buf[pos + j] ^= kptr[j];
+        pos += chunk;
+    }
+}
+
+static voidpf ZCALLBACK gp_pak_open64(voidpf opaque, const void *filename, int mode) {
+    (void)opaque;
+    if ((mode & ZLIB_FILEFUNC_MODE_READWRITEFILTER) != ZLIB_FILEFUNC_MODE_READ) return NULL;
+    int fd = open((const char *)filename, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return NULL;
+    struct stat st;
+    uint8_t hdr[GP_PACK_HEADER_BYTES] = {0};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= (off_t)GP_PACK_HEADER_BYTES ||
+        pread(fd, hdr, sizeof hdr, 0) != (ssize_t)sizeof(hdr)) {
+        close(fd);
+        return NULL;
+    }
+    uint8_t key32[32], nonce12[12];
+    if (!verifyEncryptedPackHeaderBytes(hdr, key32, nonce12)) {
+        close(fd);
+        return NULL;
+    }
+    GPEncryptedZipStream *s = (GPEncryptedZipStream *)calloc(1, sizeof(GPEncryptedZipStream));
+    if (!s) { close(fd); return NULL; }
+    if (CCCryptorCreate(kCCEncrypt, kCCAlgorithmAES, kCCOptionECBMode, key32, 32, NULL, &s->ecb) != kCCSuccess) {
+        free(s);
+        close(fd);
+        return NULL;
+    }
+    s->fd = fd;
+    s->logical_size = (uint64_t)st.st_size - GP_PACK_HEADER_BYTES;
+    s->logical_pos = 0;
+    memcpy(s->nonce12, nonce12, 12);
+    return s;
+}
+
+static uLong ZCALLBACK gp_pak_read(voidpf opaque, voidpf stream, void *buf, uLong size) {
+    (void)opaque;
+    GPEncryptedZipStream *s = (GPEncryptedZipStream *)stream;
+    if (!s || s->logical_pos >= s->logical_size || size == 0) return 0;
+    uint64_t avail = s->logical_size - s->logical_pos;
+    size_t want = (uint64_t)size > avail ? (size_t)avail : (size_t)size;
+    size_t done = 0;
+    while (done < want) {
+        ssize_t n = pread(s->fd, (uint8_t *)buf + done, want - done, (off_t)(GP_PACK_HEADER_BYTES + s->logical_pos + done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            s->last_err = errno ? errno : EIO;
+            break;
+        }
+        if (n == 0) break;
+        done += (size_t)n;
+    }
+    if (done > 0) {
+        gp_ctr_xor_inplace(s, s->logical_pos, (uint8_t *)buf, done);
+        s->logical_pos += done;
+    }
+    return (uLong)done;
+}
+
+static ZPOS64_T ZCALLBACK gp_pak_tell64(voidpf opaque, voidpf stream) {
+    (void)opaque;
+    GPEncryptedZipStream *s = (GPEncryptedZipStream *)stream;
+    return s ? (ZPOS64_T)s->logical_pos : (ZPOS64_T)-1;
+}
+
+static long ZCALLBACK gp_pak_seek64(voidpf opaque, voidpf stream, ZPOS64_T offset, int origin) {
+    (void)opaque;
+    GPEncryptedZipStream *s = (GPEncryptedZipStream *)stream;
+    if (!s) return -1;
+    uint64_t target = 0;
+    if (origin == ZLIB_FILEFUNC_SEEK_SET) target = (uint64_t)offset;
+    else if (origin == ZLIB_FILEFUNC_SEEK_CUR) target = s->logical_pos + (uint64_t)offset;
+    else if (origin == ZLIB_FILEFUNC_SEEK_END) target = s->logical_size + (uint64_t)offset;
+    else return -1;
+    if (target > s->logical_size) return -1;
+    s->logical_pos = target;
+    return 0;
+}
+
+static int ZCALLBACK gp_pak_close(voidpf opaque, voidpf stream) {
+    (void)opaque;
+    GPEncryptedZipStream *s = (GPEncryptedZipStream *)stream;
+    if (!s) return -1;
+    if (s->ecb) CCCryptorRelease(s->ecb);
+    int rc = close(s->fd);
+    free(s);
+    return rc;
+}
+
+static int ZCALLBACK gp_pak_error(voidpf opaque, voidpf stream) {
+    (void)opaque;
+    GPEncryptedZipStream *s = (GPEncryptedZipStream *)stream;
+    return s ? s->last_err : -1;
+}
+
+static unzFile openEncryptedPack64(const char *path) {
+    zlib_filefunc64_def funcs;
+    memset(&funcs, 0, sizeof(funcs));
+    funcs.zopen64_file = gp_pak_open64;
+    funcs.zread_file = gp_pak_read;
+    funcs.ztell64_file = gp_pak_tell64;
+    funcs.zseek64_file = gp_pak_seek64;
+    funcs.zclose_file = gp_pak_close;
+    funcs.zerror_file = gp_pak_error;
+    return unzOpen2_64(path, &funcs);
+}
+
+static NSError *GPArchiveError(NSString *message) {
+    return [NSError errorWithDomain:@"org.galport.ios.archive" code:1 userInfo:@{NSLocalizedDescriptionKey:message}];
+}
+
+BOOL GPRegularFile(NSURL *url, uint64_t *size) {
+    if (!url.isFileURL) return NO;
+    const char *p = url.fileSystemRepresentation;
+    if (!p) return NO;
+    struct stat st;
+    if (lstat(p, &st) || !S_ISREG(st.st_mode) || st.st_size < 0) return NO;
+    if (size) *size = (uint64_t)st.st_size;
+    return YES;
+}
+
+static uint16_t rd16le(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint32_t rd32le(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+
+/** Parse Info-ZIP `0x7075` Unicode Path Extra Field when CRC32 matches raw filename bytes. */
+static NSString *extractUnicodeExtraPath(const char *rawName, NSUInteger nameLen, const uint8_t *extra, NSUInteger extraLen) {
+    if (!extra || extraLen < 9) return nil;
+    uint32_t wantCrc = (uint32_t)crc32(0L, (const Bytef *)rawName, (uInt)nameLen);
+    NSUInteger pos = 0;
+    while (pos + 4 <= extraLen) {
+        uint16_t tag = rd16le(extra + pos);
+        uint16_t sz  = rd16le(extra + pos + 2);
+        pos += 4;
+        if (pos + sz > extraLen) break;
+        if (tag == 0x7075 && sz >= 5 && extra[pos] == 1 && rd32le(extra + pos + 1) == wantCrc) {
+            NSString *u = [[NSString alloc] initWithBytes:extra + pos + 5 length:sz - 5 encoding:NSUTF8StringEncoding];
+            return u ? u.precomposedStringWithCanonicalMapping : nil;
+        }
+        pos += sz;
+    }
+    return nil;
+}
+
+static NSString *normalizeArchiveRel(NSString *raw) {
+    NSString *norm = [[raw stringByReplacingOccurrencesOfString:@"\\" withString:@"/"] precomposedStringWithCanonicalMapping];
+    while ([norm hasPrefix:@"/"]) norm = [norm substringFromIndex:1];
+    return norm;
+}
+
+static NSString *canonicalCandidateTarget(NSString *norm, NSSet<NSString *> *expectedLower) {
+    if ([norm hasPrefix:@"__MACOSX/"] || [norm hasSuffix:@"/.DS_Store"] || [norm isEqualToString:@".DS_Store"]) return nil;
+    NSString *work = [norm hasPrefix:@"game/"] ? [norm substringFromIndex:5] : norm;
+    NSString *low = work.lowercaseString;
+    if ([expectedLower containsObject:low]) return low;
+    NSRange slash = [work rangeOfString:@"/"];
+    if (slash.location != NSNotFound && slash.location + 1 < work.length) {
+        NSString *sub = [work substringFromIndex:slash.location + 1].lowercaseString;
+        if ([expectedLower containsObject:sub]) return sub;
+    }
+    return nil;
+}
+
+static NSStringEncoding encodingFromExplicitName(NSString *name) {
+    NSString *low = (name ?: @"auto").lowercaseString;
+    if ([low isEqualToString:@"utf-8"] || [low isEqualToString:@"utf8"]) return NSUTF8StringEncoding;
+    if ([low isEqualToString:@"shift_jis"] || [low isEqualToString:@"sjis"] || [low isEqualToString:@"cp932"])
+        return NSShiftJISStringEncoding;
+    if ([low isEqualToString:@"gb18030"] || [low isEqualToString:@"gbk"] || [low isEqualToString:@"cp936"]) {
+        NSStringEncoding gb = CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingGB_18030_2000);
+        return gb != kCFStringEncodingInvalidId ? gb : NSUTF8StringEncoding;
+    }
+    return 0;
+}
+
+static NSError *inspectArchiveHeader(NSURL *url, BOOL *outIsEncryptedPack) {
+    if (outIsEncryptedPack) *outIsEncryptedPack = NO;
+    int fd = open(url.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        return GPArchiveError(@"无法读取所选数据包。建议先将 .pak 或 .zip 放入「文件 → 我的 iPhone/iPad」本应用目录后再点导入。");
+    }
+    struct stat st;
+    unsigned char hdr[GP_PACK_HEADER_BYTES] = {0};
+    int stErr = fstat(fd, &st);
+    ssize_t n = stErr == 0 ? read(fd, hdr, sizeof hdr) : -1;
+    close(fd);
+    if (stErr != 0 || !S_ISREG(st.st_mode)) {
+        return GPArchiveError(@"所选项目不是普通文件。若已解压为文件夹，请点击「导入游戏文件夹」。");
+    }
+    if (st.st_size == 0 || n <= 0) {
+        return GPArchiveError(@"所选数据包为空（0 字节），请确认已完整传输到本机。");
+    }
+    if (n == (ssize_t)GP_PACK_HEADER_BYTES && st.st_size > (off_t)GP_PACK_HEADER_BYTES &&
+        verifyEncryptedPackHeaderBytes(hdr, NULL, NULL)) {
+        if (outIsEncryptedPack) *outIsEncryptedPack = YES;
+        return nil;
+    }
+    if (n >= 4 && hdr[0] == 'R' && hdr[1] == 'a' && hdr[2] == 'r' && hdr[3] == '!') {
+        return GPArchiveError(@"检测到 RAR 压缩包：请使用加密 .pak / ZIP64 离线包，或先解压出文件夹后点「导入游戏文件夹」。");
+    }
+    if (n >= 6 && hdr[0] == '7' && hdr[1] == 'z' && hdr[2] == 0xBC && hdr[3] == 0xAF) {
+        return GPArchiveError(@"检测到 7z 压缩包：请使用加密 .pak / ZIP64 离线包，或先解压出文件夹后点「导入游戏文件夹」。");
+    }
+    if (n >= 2 && hdr[0] == 'M' && hdr[1] == 'Z') {
+        return GPArchiveError(@"所选文件为 .exe/.dll 程序：请点击「导入游戏文件夹」并选择完整游戏目录。");
+    }
+    if (n < 2 || hdr[0] != 'P' || hdr[1] != 'K') {
+        return GPArchiveError(@"所选文件不是有效的本游戏加密离线包 (.pak) 或 ZIP64 数据包。");
+    }
+    return nil;
+}
+
+@interface GPRawArchiveEntry : NSObject
+@property (nonatomic) uint16_t flags;
+@property (nonatomic) uint64_t uncompressedSize;
+@property (nonatomic, strong) NSData *rawName;
+@property (nonatomic, copy) NSString *unicodeExtra;
+@property (nonatomic, strong) NSData *posData;
+@end
+@implementation GPRawArchiveEntry
+@end
+
+@implementation GPArchive {
+    unzFile _file;
+    NSDictionary<NSString *, NSData *> *_positions;
+    NSURL *_tempCopy;
+}
+
+- (instancetype)initWithURL:(NSURL *)url maxEntries:(NSUInteger)limit error:(NSError **)error {
+    return [self initWithURL:url maxEntries:limit expectedTargets:nil explicitCharset:@"auto" error:error];
+}
+
+- (instancetype)initWithURL:(NSURL *)url
+                 maxEntries:(NSUInteger)limit
+            expectedTargets:(NSSet<NSString *> *)expectedLower
+            explicitCharset:(NSString *)explicitCharset
+                      error:(NSError **)error {
+    if (!(self = [super init])) return nil;
+    NSURL *readURL = url;
+    if (!GPRegularFile(readURL, NULL)) {
+        NSFileCoordinator *coord = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+        NSError *coordErr = nil;
+        __block NSURL *cloned = nil;
+        __block NSError *copyErr = nil;
+        [coord coordinateReadingItemAtURL:url options:NSFileCoordinatorReadingWithoutChanges error:&coordErr byAccessor:^(NSURL *newURL) {
+            if (!GPRegularFile(newURL, NULL)) return;
+            NSFileManager *fm = NSFileManager.defaultManager;
+            NSURL *tmp = [fm.temporaryDirectory URLByAppendingPathComponent:
+                [NSString stringWithFormat:@"gp-coord-%@.pak", NSUUID.UUID.UUIDString]];
+            if ([fm copyItemAtURL:newURL toURL:tmp error:&copyErr]) cloned = tmp;
+        }];
+        if (cloned) {
+            _tempCopy = cloned;
+            readURL = cloned;
+        } else {
+            if (error) *error = GPArchiveError(@"无法直接读取该位置的文件（可能仍在云端未下载完成）。");
+            return nil;
+        }
+    }
+    BOOL isEncryptedPack = NO;
+    NSError *hdrErr = inspectArchiveHeader(readURL, &isEncryptedPack);
+    if (hdrErr) {
+        if (error) *error = hdrErr;
+        return nil;
+    }
+    _file = isEncryptedPack
+        ? openEncryptedPack64(readURL.fileSystemRepresentation)
+        : unzOpen64(readURL.fileSystemRepresentation);
+    if (!_file) {
+        if (error) *error = GPArchiveError(@"无法打开数据包文件，请确认文件完整且未损坏。");
+        return nil;
+    }
+
+    NSMutableArray<GPRawArchiveEntry *> *rawEntries = [NSMutableArray array];
+    BOOL anyNeedsLegacy = NO;
+    int rc = unzGoToFirstFile(_file);
+    while (rc == UNZ_OK) {
+        unz_file_info64 info;
+        unz64_file_pos pos;
+        char buf[1024] = {0};
+        uint8_t extra[2048] = {0};
+        if (unzGetCurrentFileInfo64(_file, &info, buf, sizeof buf, extra, sizeof extra, NULL, 0) != UNZ_OK ||
+            info.size_filename == 0 || info.size_filename >= sizeof buf ||
+            memchr(buf, 0, info.size_filename)) {
+            if (error) *error = GPArchiveError(@"ZIP 含有损坏或过长的文件名条目。");
+            return nil;
+        }
+        if (info.flag & 1) {
+            if (error) *error = GPArchiveError(@"传统密码 ZIP 不受支持；请使用 build_offline_pack.py 生成的加密 .pak 或解压目录。");
+            return nil;
+        }
+        if (((info.external_fa >> 16) & S_IFMT) == S_IFLNK) {
+            if (error) *error = GPArchiveError(@"ZIP 含有不支持的符号链接条目。");
+            return nil;
+        }
+        if (rawEntries.count >= limit || unzGetFilePos64(_file, &pos) != UNZ_OK) {
+            if (error) *error = GPArchiveError(@"ZIP 条目数量超出上限或目录损坏。");
+            return nil;
+        }
+        GPRawArchiveEntry *re = [GPRawArchiveEntry new];
+        re.flags = (uint16_t)info.flag;
+        re.uncompressedSize = info.uncompressed_size;
+        re.rawName = [NSData dataWithBytes:buf length:info.size_filename];
+        NSUInteger extraUsed = info.size_file_extra < sizeof(extra) ? (NSUInteger)info.size_file_extra : sizeof(extra);
+        re.unicodeExtra = extractUnicodeExtraPath(buf, info.size_filename, extra, extraUsed);
+        re.posData = [NSData dataWithBytes:&pos length:sizeof pos];
+        if (!re.unicodeExtra && ((re.flags & 0x0800) == 0)) {
+            for (NSUInteger bi = 0; bi < info.size_filename; bi++) {
+                if (((uint8_t)buf[bi] & 0x80u) != 0) { anyNeedsLegacy = YES; break; }
+            }
+        }
+        [rawEntries addObject:re];
+        rc = unzGoToNextFile(_file);
+    }
+    if (rc != UNZ_END_OF_LIST_OF_FILE || !rawEntries.count) {
+        if (error) *error = GPArchiveError(@"数据包目录缺失或损坏。");
+        return nil;
+    }
+
+    NSStringEncoding chosenEnc = encodingFromExplicitName(explicitCharset);
+    if (chosenEnc == 0) {
+        if (!anyNeedsLegacy) {
+            chosenEnc = NSUTF8StringEncoding;
+        } else {
+            NSStringEncoding gb18030 = CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingGB_18030_2000);
+            NSArray<NSNumber *> *cands = gb18030 != kCFStringEncodingInvalidId
+                ? @[@(NSUTF8StringEncoding), @(NSShiftJISStringEncoding), @(gb18030)]
+                : @[@(NSUTF8StringEncoding), @(NSShiftJISStringEncoding)];
+            NSMutableArray<NSNumber *> *fullEncs = [NSMutableArray array];
+            NSMutableArray<NSDictionary *> *fullMaps = [NSMutableArray array];
+
+            for (NSNumber *encNum in cands) {
+                NSStringEncoding enc = (NSStringEncoding)encNum.unsignedIntegerValue;
+                BOOL ok = YES;
+                NSMutableSet<NSString *> *matched = [NSMutableSet set];
+                NSMutableDictionary<NSNumber *, NSString *> *idxMap = [NSMutableDictionary dictionary];
+                for (NSUInteger idx = 0; idx < rawEntries.count; idx++) {
+                    GPRawArchiveEntry *re = rawEntries[idx];
+                    NSString *dec = re.unicodeExtra;
+                    if (!dec) {
+                        NSStringEncoding useEnc = (re.flags & 0x0800) ? NSUTF8StringEncoding : enc;
+                        dec = [[NSString alloc] initWithData:re.rawName encoding:useEnc];
+                    }
+                    if (!dec) { ok = NO; break; }
+                    NSString *norm = normalizeArchiveRel(dec);
+                    if ([norm hasSuffix:@"/"] && re.uncompressedSize == 0) continue;
+                    if (expectedLower.count) {
+                        NSString *t = canonicalCandidateTarget(norm, expectedLower);
+                        if (t) {
+                            if ([matched containsObject:t]) { ok = NO; break; }
+                            [matched addObject:t];
+                            idxMap[@(idx)] = t;
+                        }
+                    }
+                }
+                if (ok && (!expectedLower.count || matched.count == expectedLower.count)) {
+                    [fullEncs addObject:encNum];
+                    [fullMaps addObject:idxMap];
+                }
+            }
+            if (fullEncs.count == 1) {
+                chosenEnc = (NSStringEncoding)fullEncs.firstObject.unsignedIntegerValue;
+            } else if (fullEncs.count > 1) {
+                NSDictionary *m0 = fullMaps.firstObject;
+                for (NSUInteger i = 1; i < fullMaps.count; i++) {
+                    if (![m0 isEqualToDictionary:fullMaps[i]]) {
+                        if (error) *error = GPArchiveError(@"ZIP 文件名编码存在歧义（Shift_JIS 与 GB18030 映射冲突），请在 gp_profile.json 显式声明 archive_encoding。");
+                        return nil;
+                    }
+                }
+                chosenEnc = (NSStringEncoding)fullEncs.firstObject.unsignedIntegerValue;
+            } else {
+                chosenEnc = NSShiftJISStringEncoding;
+            }
+        }
+    }
+
+    NSMutableDictionary *entries = [NSMutableDictionary dictionary];
+    NSMutableDictionary *positions = [NSMutableDictionary dictionary];
+    NSMutableSet *seenLower = [NSMutableSet set];
+    for (GPRawArchiveEntry *re in rawEntries) {
+        NSString *dec = re.unicodeExtra;
+        if (!dec) {
+            NSStringEncoding useEnc = (re.flags & 0x0800) ? NSUTF8StringEncoding : chosenEnc;
+            dec = [[NSString alloc] initWithData:re.rawName encoding:useEnc];
+        }
+        if (!dec) {
+            if (error) *error = GPArchiveError(@"ZIP 中存在无法按目标编码解码的文件名。");
+            return nil;
+        }
+        NSString *norm = normalizeArchiveRel(dec);
+        if ([norm hasSuffix:@"/"] && re.uncompressedSize == 0) continue;
+        if ([seenLower containsObject:norm.lowercaseString]) {
+            if (error) *error = GPArchiveError([NSString stringWithFormat:@"ZIP 中存在重复或大小写/NFC 冲突条目：%@", norm]);
+            return nil;
+        }
+        [seenLower addObject:norm.lowercaseString];
+        entries[norm] = @(re.uncompressedSize);
+        positions[norm] = re.posData;
+    }
+    if (!entries.count) {
+        if (error) *error = GPArchiveError(@"ZIP 中没有有效文件条目。");
+        return nil;
+    }
+    _entries = [entries copy];
+    _positions = [positions copy];
+    return self;
+}
+
+- (void)dealloc {
+    if (_file) unzClose(_file);
+    if (_tempCopy) [NSFileManager.defaultManager removeItemAtURL:_tempCopy error:NULL];
+}
+
+- (BOOL)read:(NSString *)name limit:(uint64_t)limit sink:(GPZipSink)sink error:(NSError **)error {
+    NSData *encoded = _positions[name];
+    uint64_t expected = [self.entries[name] unsignedLongLongValue];
+    unz64_file_pos pos;
+    BOOL ok = encoded && expected <= limit;
+    if (!ok && encoded && expected > limit && error && !*error) {
+        *error = GPArchiveError(@"Metadata too large");
+    }
+    if (ok) {
+        [encoded getBytes:&pos length:sizeof pos];
+        ok = unzGoToFilePos64(_file, &pos) == UNZ_OK && unzOpenCurrentFile(_file) == UNZ_OK;
+    }
+    if (ok) {
+        NSMutableData *buffer = [NSMutableData dataWithLength:256 * 1024];
+        uint64_t total = 0;
+        int n;
+        while ((n = unzReadCurrentFile(_file, buffer.mutableBytes, (unsigned)buffer.length)) > 0) {
+            if ((uint64_t)n > expected - total || !sink(buffer.bytes, (NSUInteger)n)) { ok = NO; break; }
+            total += (uint64_t)n;
+        }
+        int closeResult = unzCloseCurrentFile(_file);
+        ok = ok && n == 0 && total == expected && closeResult == UNZ_OK;
+    }
+    if (!ok && error && !*error) {
+        *error = GPArchiveError([NSString stringWithFormat:@"条目读取或 CRC32 校验失败：%@", name]);
+    }
+    return ok;
+}
+@end
+
+/* ---- Crash-Safe Transactional Save Backup & Restore (v2.1.1–v2.1.4 / T01–T03 & T09) ---- */
+static const uint64_t kBackupLimit = 256u * 1024u * 1024u;
+static const uint64_t kMaxSaveManifestBytes = 4u * 1024u * 1024u;
+static const NSUInteger kMaxIOSSaveEntries = 4096u;
+static const NSUInteger kMaxIOSSavePayloadEntries = kMaxIOSSaveEntries - 2u;
+static const NSUInteger kMaxIOSSavePathSegments = 32u;
+static NSString *const kBackupManifest = @"gp-save-manifest.json";
+static NSString *const kBackupMarker   = @"gp-save-backup.txt";
+
+static BOOL isValidSaveBackupRelPath(NSString *p) {
+    if (!p.length || [p hasPrefix:@"/"] || [p hasSuffix:@"/"] || [p containsString:@"\\"]) return NO;
+    NSArray<NSString *> *segs = [p componentsSeparatedByString:@"/"];
+    if (segs.count > kMaxIOSSavePathSegments) return NO;
+    NSCharacterSet *badSet = [NSCharacterSet characterSetWithCharactersInString:@":*?\"<>|"];
+    for (NSString *seg in segs) {
+        if (!seg.length || [seg isEqualToString:@"."] || [seg isEqualToString:@".."]) return NO;
+        if ([seg rangeOfCharacterFromSet:badSet].location != NSNotFound) return NO;
+        if ([seg rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) return NO;
+    }
+    return YES;
+}
+
+static BOOL isAllowedSaveRelPath(NSString *norm, NSArray<NSString *> *roots, NSSet<NSString *> *rootFiles) {
+    if (!isValidSaveBackupRelPath(norm)) return NO;
+    if (![norm containsString:@"/"]) return [rootFiles containsObject:norm];
+    for (NSString *r in roots) {
+        if ([norm hasPrefix:[r stringByAppendingString:@"/"]]) return YES;
+    }
+    return NO;
+}
+
+static NSString *sha256HexOfURL(NSURL *fileURL) {
+    int fd = open(fileURL.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return nil;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    uint8_t buf[65536];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof buf)) > 0) CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
+    close(fd);
+    if (n < 0) return nil;
+    uint8_t dg[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(dg, &ctx);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", dg[i]];
+    return hex;
+}
+
+#define kMaxIOSSnapshotDepth 128
+#define kMaxIOSSaveCollectDepth 32
+
+static BOOL copyTreeSyncedIOS(NSFileManager *fm, NSURL *srcDir, NSURL *dstDir, int depth, NSError **error) {
+    struct stat st;
+    if (lstat(srcDir.fileSystemRepresentation, &st) != 0) {
+        if (errno == ENOENT) return YES;
+        if (error) *error = GPArchiveError(@"无法读取现有 userdata 根目录属性，已中止恢复以保护旧数据。");
+        return NO;
+    }
+    if (depth > kMaxIOSSnapshotDepth) {
+        if (error) *error = GPArchiveError(@"现有 userdata 目录层级超过安全快照上限，已中止恢复以保护全部旧数据。");
+        return NO;
+    }
+    if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+        if (error) *error = GPArchiveError(@"现有 userdata 含符号链接或异常目录，已中止恢复以保护旧数据。");
+        return NO;
+    }
+    if (![fm createDirectoryAtURL:dstDir withIntermediateDirectories:YES attributes:nil error:error]) return NO;
+    NSArray<NSURL *> *items = [fm contentsOfDirectoryAtURL:srcDir includingPropertiesForKeys:nil options:0 error:error];
+    if (!items) return NO;
+    for (NSURL *item in items) {
+        NSString *name = item.lastPathComponent;
+        if (depth == 0 && [name hasPrefix:@".tx-"]) continue;
+        struct stat cst;
+        if (lstat(item.fileSystemRepresentation, &cst) != 0) {
+            if (error) *error = GPArchiveError([NSString stringWithFormat:@"无法读取现有 userdata 条目：%@", name]);
+            return NO;
+        }
+        if (S_ISLNK(cst.st_mode)) {
+            if (error) *error = GPArchiveError([NSString stringWithFormat:@"现有 userdata 内含符号链接：%@，已中止替换以防丢失。", name]);
+            return NO;
+        }
+        NSURL *target = [dstDir URLByAppendingPathComponent:name isDirectory:S_ISDIR(cst.st_mode)];
+        if (S_ISDIR(cst.st_mode)) {
+            if (!copyTreeSyncedIOS(fm, item, target, depth + 1, error)) return NO;
+        } else if (S_ISREG(cst.st_mode)) {
+            int inFd = open(item.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
+            int outFd = open(target.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (inFd < 0 || outFd < 0) {
+                if (inFd >= 0) close(inFd);
+                if (outFd >= 0) close(outFd);
+                if (error) *error = GPArchiveError(@"无法复制原存档快照文件。");
+                return NO;
+            }
+            uint8_t buf[65536];
+            ssize_t n;
+            uint64_t copiedBytes = 0;
+            BOOL ok = YES;
+            while ((n = read(inFd, buf, sizeof buf)) > 0) {
+                if (write(outFd, buf, (size_t)n) != n) { ok = NO; break; }
+                copiedBytes += (uint64_t)n;
+            }
+            if (n < 0 || copiedBytes != (uint64_t)cst.st_size || fsync(outFd) != 0) ok = NO;
+            close(inFd);
+            if (close(outFd) != 0) ok = NO;
+            if (!ok) {
+                if (error) *error = GPArchiveError(@"原存档快照落盘校验失败，已中止恢复。");
+                return NO;
+            }
+        } else {
+            if (error) *error = GPArchiveError([NSString stringWithFormat:@"现有 userdata 内含特殊文件：%@，已中止恢复。", name]);
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static BOOL zipStart(zipFile z, NSString *path) {
+    zip_fileinfo info = {0};
+    return zipOpenNewFileInZip64(z, path.UTF8String, &info, NULL, 0, NULL, 0, NULL, Z_DEFLATED, 2, 0) == ZIP_OK;
+}
+
+BOOL GPSaveRegisterExportCandidate(NSURL *item, const struct stat *cst, NSString *normRel,
+                                   NSMutableArray<NSURL *> *urls, NSMutableArray<NSString *> *rels,
+                                   NSMutableDictionary<NSString *, NSString *> *seenByAlias, NSError **error) {
+    NSString *aliasKey = normRel.lowercaseString;
+    NSString *entityKey = [NSString stringWithFormat:@"%llu:%llu",
+                           (unsigned long long)cst->st_dev, (unsigned long long)cst->st_ino];
+    NSString *existingEntity = seenByAlias[aliasKey];
+    if (existingEntity != nil) {
+        if ([existingEntity isEqualToString:entityKey]) {
+            /* Overlapping saveRoots or case-insensitive alias pointing to the exact same physical inode: deduplicate. */
+            return YES;
+        }
+        if (error) {
+            *error = GPArchiveError([NSString stringWithFormat:@"待导出存档存在 NFC 归一化或大小写撞名的不同源文件：%@", normRel]);
+        }
+        return NO;
+    }
+    if (urls.count >= kMaxIOSSavePayloadEntries) {
+        if (error) *error = GPArchiveError(@"待导出存档条目数超过备份安全上限。");
+        return NO;
+    }
+    seenByAlias[aliasKey] = entityKey;
+    [urls addObject:item];
+    [rels addObject:normRel];
+    return YES;
+}
+
+static BOOL collectSaveFiles(NSURL *dir, NSString *relPrefix, NSArray<NSString *> *saveRoots,
+                             NSSet<NSString *> *saveRootFiles, NSMutableArray<NSURL *> *urls,
+                             NSMutableArray<NSString *> *rels,
+                             NSMutableDictionary<NSString *, NSString *> *seenByAlias,
+                             int depth, NSError **error) {
+    struct stat st;
+    if (lstat(dir.fileSystemRepresentation, &st) != 0) {
+        if (errno == ENOENT) return YES;
+        if (error) *error = GPArchiveError(@"读取存档目录失败。");
+        return NO;
+    }
+    if (depth > kMaxIOSSaveCollectDepth) {
+        if (error) *error = GPArchiveError(@"存档子目录层级超过安全上限。");
+        return NO;
+    }
+    if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+        if (error) *error = GPArchiveError(@"存档子目录类型异常（拒绝符号链接）。");
+        return NO;
+    }
+    NSArray<NSURL *> *items = [NSFileManager.defaultManager contentsOfDirectoryAtURL:dir
+                                                          includingPropertiesForKeys:nil
+                                                                             options:NSDirectoryEnumerationSkipsHiddenFiles error:error];
+    if (!items) return NO;
+    items = [items sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+        return [a.lastPathComponent compare:b.lastPathComponent];
+    }];
+    for (NSURL *item in items) {
+        NSString *name = item.lastPathComponent.precomposedStringWithCanonicalMapping;
+        if ([name hasPrefix:@"."]) continue;
+        struct stat cst;
+        if (lstat(item.fileSystemRepresentation, &cst) != 0 || S_ISLNK(cst.st_mode)) continue;
+        NSString *rel = [NSString stringWithFormat:@"%@/%@", relPrefix, name];
+        if (S_ISDIR(cst.st_mode)) {
+            if (!collectSaveFiles(item, rel, saveRoots, saveRootFiles, urls, rels, seenByAlias, depth + 1, error)) return NO;
+        } else if (S_ISREG(cst.st_mode)) {
+            if (!isAllowedSaveRelPath(rel, saveRoots, saveRootFiles)) {
+                if (error) *error = GPArchiveError([NSString stringWithFormat:@"待导出存档路径超出可恢复相对路径范围：%@", rel]);
+                return NO;
+            }
+            if (!GPSaveRegisterExportCandidate(item, &cst, rel, urls, rels, seenByAlias, error)) {
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
+
+static BOOL zipAddRegularFile(zipFile z, NSURL *file, NSString *entryPath, uint64_t *total, NSUInteger *count) {
+    int fd = open(file.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size > kBackupLimit - *total || ++(*count) > 4096 ||
+        !zipStart(z, entryPath)) {
+        if (fd >= 0) close(fd);
+        return NO;
+    }
+    unsigned char buffer[65536];
+    ssize_t n;
+    uint64_t fileBytes = 0;
+    BOOL ok = YES;
+    while ((n = read(fd, buffer, sizeof buffer)) != 0) {
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 || (uint64_t)n > kBackupLimit - *total ||
+            zipWriteInFileInZip(z, buffer, (unsigned)n) != ZIP_OK) { ok = NO; break; }
+        *total += (uint64_t)n;
+        fileBytes += (uint64_t)n;
+    }
+    close(fd);
+    if (zipCloseFileInZip(z) != ZIP_OK || fileBytes != (uint64_t)st.st_size) ok = NO;
+    return ok;
+}
+
+static BOOL removeTreeCheckedIOS(NSFileManager *fm, NSURL *url) {
+    if (!url || ![fm fileExistsAtPath:url.path]) return YES;
+    return [fm removeItemAtURL:url error:NULL] || ![fm fileExistsAtPath:url.path];
+}
+
+static BOOL isSingleChildNameIOS(NSString *name) {
+    return name.length > 0 && ![name isEqualToString:@"."] && ![name isEqualToString:@".."] &&
+           ![name containsString:@"/"] && ![name containsString:@"\\"];
+}
+
+static BOOL hasAnyRegularFileIOS(NSFileManager *fm, NSURL *dir, int depth) {
+    if (!dir || depth > kMaxIOSSnapshotDepth) return NO;
+    struct stat st;
+    if (lstat(dir.fileSystemRepresentation, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return NO;
+    NSArray<NSURL *> *items = [fm contentsOfDirectoryAtURL:dir includingPropertiesForKeys:nil options:0 error:NULL];
+    for (NSURL *item in items) {
+        struct stat cst;
+        if (lstat(item.fileSystemRepresentation, &cst) != 0 || S_ISLNK(cst.st_mode)) continue;
+        if (S_ISREG(cst.st_mode)) return YES;
+        if (S_ISDIR(cst.st_mode) && hasAnyRegularFileIOS(fm, item, depth + 1)) return YES;
+    }
+    return NO;
+}
+
+static BOOL writeJournalSyncedIOS(NSURL *jf, NSString *profileId, NSString *txId, NSString *state,
+                                  NSURL *prevDir, NSURL *nextDir, NSURL *stageDir, NSError **error) {
+    NSMutableDictionary *dict = [@{
+        @"schema_version": @2,
+        @"profile_id": profileId ?: @"",
+        @"tx_id": txId ?: @"",
+        @"state": state ?: @"PREPARED",
+        @"backup": prevDir.lastPathComponent ?: @"",
+        @"next": nextDir.lastPathComponent ?: @"",
+    } mutableCopy];
+    if (stageDir) dict[@"stage"] = stageDir.lastPathComponent;
+    NSData *jBytes = [NSJSONSerialization dataWithJSONObject:dict options:0 error:error];
+    if (!jBytes) return NO;
+    return [jBytes writeToURL:jf options:NSDataWritingAtomic error:error];
+}
+
+@implementation GPSaveBackup
+
++ (BOOL)recoverPendingTransactionAtRoot:(NSURL *)root
+                              profileId:(NSString *)profileId
+                                  error:(NSError **)error {
+    if (!root || !profileId.length) return YES;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *parent = [root URLByDeletingLastPathComponent];
+    struct stat pst;
+    if (lstat(parent.fileSystemRepresentation, &pst) != 0) {
+        if (errno == ENOENT) return YES;
+        if (error) *error = GPArchiveError(@"无法访问存档父目录。");
+        return NO;
+    }
+    if (S_ISLNK(pst.st_mode) || !S_ISDIR(pst.st_mode)) {
+        if (error) *error = GPArchiveError(@"存档父目录类型异常或为符号链接，已阻止事务恢复。");
+        return NO;
+    }
+    NSString *parentResolved = parent.URLByResolvingSymlinksInPath.standardizedURL.path;
+
+    NSURL *jf = [parent URLByAppendingPathComponent:[NSString stringWithFormat:@".tx-journal-%@.json", profileId]];
+    struct stat jst;
+    if (lstat(jf.fileSystemRepresentation, &jst) == 0) {
+        if (S_ISLNK(jst.st_mode) || !S_ISREG(jst.st_mode)) {
+            if (error) *error = GPArchiveError(@"存档事务日志类型异常，已保留现场并进入只读保护模式。");
+            return NO;
+        }
+        NSData *jData = [NSData dataWithContentsOfURL:jf];
+        NSDictionary *j = jData ? [NSJSONSerialization JSONObjectWithData:jData options:0 error:NULL] : nil;
+        if (![j isKindOfClass:NSDictionary.class]) {
+            if (error) *error = GPArchiveError(@"存档事务日志无法解析，已保留快照并进入只读保护状态。");
+            return NO;
+        }
+        if (![j[@"profile_id"] isKindOfClass:NSString.class] || ![profileId isEqualToString:j[@"profile_id"]]) {
+            if (error) *error = GPArchiveError(@"存档事务日志 profile_id 与当前游戏不匹配，已拒绝清理并进入保护模式。");
+            return NO;
+        }
+        NSString *state = @"PREPARED";
+        if (j[@"state"] != nil) {
+            if (![j[@"state"] isKindOfClass:NSString.class] ||
+                (![j[@"state"] isEqualToString:@"PREPARED"] && ![j[@"state"] isEqualToString:@"COMMITTED"])) {
+                if (error) *error = GPArchiveError(@"存档事务日志状态未知，已保留现场并进入只读保护状态。");
+                return NO;
+            }
+            state = j[@"state"];
+        }
+        if (![j[@"backup"] isKindOfClass:NSString.class] || ![j[@"next"] isKindOfClass:NSString.class] ||
+            (j[@"stage"] != nil && ![j[@"stage"] isKindOfClass:NSString.class])) {
+            if (error) *error = GPArchiveError(@"存档事务日志目录字段非法，已保留现场。");
+            return NO;
+        }
+        NSString *bName = j[@"backup"];
+        NSString *nName = j[@"next"];
+        NSString *sName = j[@"stage"] ?: @"";
+        NSString *prevPfx = [NSString stringWithFormat:@".tx-prev-%@-", profileId];
+        NSString *nextPfx = [NSString stringWithFormat:@".tx-next-%@-", profileId];
+        NSString *stagePfx = [NSString stringWithFormat:@".tx-stage-%@-", profileId];
+        if (!isSingleChildNameIOS(bName) || !isSingleChildNameIOS(nName) ||
+            (sName.length && !isSingleChildNameIOS(sName)) ||
+            ![bName hasPrefix:prevPfx] || bName.length <= prevPfx.length) {
+            if (error) *error = GPArchiveError(@"存档事务日志目录归属校验失败，已拒绝清理。");
+            return NO;
+        }
+        NSString *txSuffix = [bName substringFromIndex:prevPfx.length];
+        if (![nName isEqualToString:[nextPfx stringByAppendingString:txSuffix]] ||
+            (sName.length && ![sName isEqualToString:[stagePfx stringByAppendingString:txSuffix]])) {
+            if (error) *error = GPArchiveError(@"存档事务日志目录后缀不一致，已保留现场。");
+            return NO;
+        }
+        if (j[@"tx_id"] != nil && (![j[@"tx_id"] isKindOfClass:NSString.class] || ![txSuffix isEqualToString:j[@"tx_id"]])) {
+            if (error) *error = GPArchiveError(@"存档事务日志 tx_id 与目录后缀不一致。");
+            return NO;
+        }
+
+        NSURL *prev = [parent URLByAppendingPathComponent:bName];
+        NSURL *next = [parent URLByAppendingPathComponent:nName];
+        NSURL *stage = sName.length ? [parent URLByAppendingPathComponent:sName] : nil;
+        NSArray<NSURL *> *cands = stage ? @[root, prev, next, stage] : @[root, prev, next];
+        for (NSURL *cand in cands) {
+            struct stat cst;
+            if (lstat(cand.fileSystemRepresentation, &cst) == 0 && S_ISLNK(cst.st_mode)) {
+                if (error) *error = GPArchiveError(@"存档事务目录存在符号链接，已拒绝清理。");
+                return NO;
+            }
+            NSString *candParent = [cand URLByDeletingLastPathComponent].URLByResolvingSymlinksInPath.standardizedURL.path;
+            if (![candParent isEqualToString:parentResolved]) {
+                if (error) *error = GPArchiveError(@"存档事务目录父路径越界。");
+                return NO;
+            }
+            if (cand != root && [cand.lastPathComponent isEqualToString:root.lastPathComponent]) {
+                if (error) *error = GPArchiveError(@"存档事务快照不得与目标根目录同名。");
+                return NO;
+            }
+        }
+
+        BOOL rootIsDir = NO, prevIsDir = NO, nextIsDir = NO, stageIsDir = NO;
+        BOOL rootExists = [fm fileExistsAtPath:root.path isDirectory:&rootIsDir];
+        BOOL prevExists = [fm fileExistsAtPath:prev.path isDirectory:&prevIsDir];
+        BOOL nextExists = [fm fileExistsAtPath:next.path isDirectory:&nextIsDir];
+        BOOL stageExists = stage ? [fm fileExistsAtPath:stage.path isDirectory:&stageIsDir] : NO;
+        if ((rootExists && !rootIsDir) || (prevExists && !prevIsDir) || (nextExists && !nextIsDir) || (stageExists && !stageIsDir)) {
+            if (error) *error = GPArchiveError(@"存档事务路径存在非目录文件，已保留现场并进入只读保护模式。");
+            return NO;
+        }
+
+        if ([state isEqualToString:@"COMMITTED"]) {
+            if (rootExists && nextExists) {
+                if (error) *error = GPArchiveError(@"已提交事务同时存在目标目录与 next 快照，状态歧义，已保留数据进入保护模式。");
+                return NO;
+            }
+            if (!rootExists) {
+                NSURL *cand = nextExists ? next : (prevExists ? prev : nil);
+                if (!cand || rename(cand.fileSystemRepresentation, root.fileSystemRepresentation) != 0) {
+                    if (error) *error = GPArchiveError(@"已提交存档目录恢复改名失败，已保留事务快照等待重试。");
+                    return NO;
+                }
+            }
+            BOOL cPrev = removeTreeCheckedIOS(fm, prev);
+            BOOL cNext = removeTreeCheckedIOS(fm, next);
+            removeTreeCheckedIOS(fm, stage);
+            if (!cPrev || !cNext || !removeTreeCheckedIOS(fm, jf)) {
+                if (error) *error = GPArchiveError(@"无法清理已完成的存档事务日志。");
+                return NO;
+            }
+            return YES;
+        }
+
+        /* State is PREPARED */
+        if (!rootExists) {
+            NSURL *src = prevExists ? prev : (nextExists ? next : nil);
+            if (!src) {
+                if (error) *error = GPArchiveError(@"存档事务中断且缺少可恢复快照，已进入只读保护状态。");
+                return NO;
+            }
+            if (rename(src.fileSystemRepresentation, root.fileSystemRepresentation) != 0 ||
+                ![fm fileExistsAtPath:root.path]) {
+                /* CRITICAL (R02): Never delete surviving prev/next or journal when rename fails! */
+                if (error) *error = GPArchiveError(@"存档事务自动恢复改名失败（已完整保留旧存档快照与日志，解除异常后可重试）。");
+                return NO;
+            }
+            BOOL cPrev = removeTreeCheckedIOS(fm, prev);
+            BOOL cNext = removeTreeCheckedIOS(fm, next);
+            removeTreeCheckedIOS(fm, stage);
+            if (!cPrev || !cNext || !removeTreeCheckedIOS(fm, jf)) {
+                if (error) *error = GPArchiveError(@"存档已恢复至原目录，但清理残留事务文件未完成。");
+                return NO;
+            }
+        } else {
+            if (prevExists && nextExists) {
+                /* CRITICAL (T03): target + prev + next all exist! Preserve everything! */
+                if (error) *error = GPArchiveError(@"检测到目标存档目录与新旧事务快照三者并存的异常状态，已完整保留全部快照并进入只读保护模式。");
+                return NO;
+            }
+            if (prevExists && !hasAnyRegularFileIOS(fm, root, 0) && hasAnyRegularFileIOS(fm, prev, 0)) {
+                if (error) *error = GPArchiveError(@"目标存档目录为空但旧版事务快照仍含存档数据，已保留旧版快照并进入只读保护模式。");
+                return NO;
+            }
+            BOOL cPrev = !prevExists || removeTreeCheckedIOS(fm, prev);
+            BOOL cNext = !nextExists || removeTreeCheckedIOS(fm, next);
+            removeTreeCheckedIOS(fm, stage);
+            if (!cPrev || !cNext || !removeTreeCheckedIOS(fm, jf)) {
+                if (error) *error = GPArchiveError(@"清理已恢复的存档事务日志失败。");
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
+
++ (void)recoverPendingTransactionAtRoot:(NSURL *)root profileId:(NSString *)profileId {
+    (void)[self recoverPendingTransactionAtRoot:root profileId:profileId error:NULL];
+}
+
++ (NSNumber *)exportFrom:(NSURL *)root
+               profileId:(NSString *)profileId
+             saveSubpath:(NSString *)saveSubpath
+               saveRoots:(NSArray<NSString *> *)saveRoots
+           saveRootFiles:(NSSet<NSString *> *)saveRootFiles
+                      to:(NSURL *)url
+                   error:(NSError **)error {
+    if (![self recoverPendingTransactionAtRoot:root profileId:profileId error:error]) return nil;
+    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    NSMutableArray<NSString *> *rels = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSString *> *seenByAlias = [NSMutableDictionary dictionary];
+
+    if (saveRootFiles.count > 0) {
+        struct stat rootSt;
+        if (lstat(root.fileSystemRepresentation, &rootSt) == 0 && S_ISDIR(rootSt.st_mode) && !S_ISLNK(rootSt.st_mode)) {
+            NSArray<NSURL *> *rootItems = [NSFileManager.defaultManager contentsOfDirectoryAtURL:root
+                                                                      includingPropertiesForKeys:nil
+                                                                                         options:NSDirectoryEnumerationSkipsHiddenFiles error:NULL];
+            if (rootItems) {
+                NSMutableSet<NSString *> *allowedLower = [NSMutableSet set];
+                for (NSString *rf in saveRootFiles) {
+                    [allowedLower addObject:rf.precomposedStringWithCanonicalMapping.lowercaseString];
+                }
+                rootItems = [rootItems sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+                    return [a.lastPathComponent compare:b.lastPathComponent];
+                }];
+                for (NSURL *u in rootItems) {
+                    NSString *normRf = u.lastPathComponent.precomposedStringWithCanonicalMapping;
+                    if ([normRf hasPrefix:@"."]) continue;
+                    if (![allowedLower containsObject:normRf.lowercaseString]) continue;
+                    struct stat ust;
+                    if (lstat(u.fileSystemRepresentation, &ust) == 0 && !S_ISLNK(ust.st_mode) && S_ISREG(ust.st_mode)) {
+                        if (!isAllowedSaveRelPath(normRf, saveRoots, saveRootFiles)) {
+                            if (error) *error = GPArchiveError([NSString stringWithFormat:@"待导出根目录存档路径非法：%@", normRf]);
+                            return nil;
+                        }
+                        if (!GPSaveRegisterExportCandidate(u, &ust, normRf, urls, rels, seenByAlias, error)) {
+                            return nil;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (NSString *rf in saveRootFiles) {
+        NSString *normRf = rf.precomposedStringWithCanonicalMapping;
+        NSURL *u = [root URLByAppendingPathComponent:normRf isDirectory:NO];
+        struct stat ust;
+        if (lstat(u.fileSystemRepresentation, &ust) == 0 && !S_ISLNK(ust.st_mode) && S_ISREG(ust.st_mode)) {
+            if (!isAllowedSaveRelPath(normRf, saveRoots, saveRootFiles)) {
+                if (error) *error = GPArchiveError([NSString stringWithFormat:@"待导出根目录存档路径非法：%@", normRf]);
+                return nil;
+            }
+            if (!GPSaveRegisterExportCandidate(u, &ust, normRf, urls, rels, seenByAlias, error)) {
+                return nil;
+            }
+        }
+    }
+    for (NSString *sub in saveRoots) {
+        if (!collectSaveFiles([root URLByAppendingPathComponent:sub isDirectory:YES], sub, saveRoots, saveRootFiles, urls, rels, seenByAlias, 0, error)) {
+            return nil;
+        }
+    }
+    if (!urls.count) {
+        if (error) *error = GPArchiveError(@"当前还没有可导出的存档，请先在游戏中保存一次进度。");
+        return nil;
+    }
+
+    NSMutableArray<NSDictionary *> *mRows = [NSMutableArray arrayWithCapacity:urls.count];
+    uint64_t preflightTotal = 0;
+    for (NSUInteger i = 0; i < urls.count; i++) {
+        uint64_t sz = 0;
+        NSString *sha = GPRegularFile(urls[i], &sz) ? sha256HexOfURL(urls[i]) : nil;
+        if (!sha || sz > kBackupLimit - preflightTotal) {
+            if (error) *error = GPArchiveError(sha ? @"存档总大小超过 256 MiB 安全上限。" : @"读取待备份存档摘要失败。");
+            return nil;
+        }
+        preflightTotal += sz;
+        [mRows addObject:@{@"path": rels[i], @"bytes": @(sz), @"sha256": sha}];
+    }
+    NSDictionary *manifest = @{
+        @"schema_version": @2,
+        @"backup_format": @"galport-save-backup-v2",
+        @"profile_id": profileId,
+        @"save_subpath": saveSubpath ?: @"Save",
+        @"files": mRows,
+    };
+    NSData *manifestData = [NSJSONSerialization dataWithJSONObject:manifest options:0 error:NULL];
+    if (!manifestData || (uint64_t)manifestData.length > kMaxSaveManifestBytes) {
+        if (error) {
+            *error = GPArchiveError(!manifestData
+                ? @"序列化存档清单 JSON 失败。"
+                : [NSString stringWithFormat:@"存档清单元数据大小 (%llu B) 超过恢复契约上限 (%llu B)，已中止导出并保留原有备份。",
+                   (unsigned long long)manifestData.length, (unsigned long long)kMaxSaveManifestBytes]);
+        }
+        return nil;
+    }
+    NSString *marker = [profileId stringByAppendingString:@"\n"];
+
+    /* Stage full archive to temporary sibling file BEFORE replacing existing backup at url (T02) */
+    NSURL *dstParent = [url URLByDeletingLastPathComponent];
+    NSURL *tmpUrl = [dstParent URLByAppendingPathComponent:[NSString stringWithFormat:@".tx-export-%@-%@.zip", profileId, NSUUID.UUID.UUIDString]];
+    zipFile z = zipOpen64(tmpUrl.fileSystemRepresentation, APPEND_STATUS_CREATE);
+    BOOL ok = z && manifestData &&
+        zipStart(z, kBackupManifest) &&
+        zipWriteInFileInZip(z, manifestData.bytes, (unsigned)manifestData.length) == ZIP_OK &&
+        zipCloseFileInZip(z) == ZIP_OK &&
+        zipStart(z, kBackupMarker) &&
+        zipWriteInFileInZip(z, marker.UTF8String, (unsigned)strlen(marker.UTF8String)) == ZIP_OK &&
+        zipCloseFileInZip(z) == ZIP_OK;
+    NSUInteger count = 0;
+    uint64_t total = 0;
+    for (NSUInteger i = 0; i < urls.count && ok; i++) {
+        ok = zipAddRegularFile(z, urls[i], rels[i], &total, &count);
+    }
+    if (z && zipClose(z, NULL) != ZIP_OK) ok = NO;
+    if (ok && count) {
+        if (rename(tmpUrl.fileSystemRepresentation, url.fileSystemRepresentation) != 0) {
+            ok = NO;
+        }
+    }
+    if (!ok || !count) {
+        [NSFileManager.defaultManager removeItemAtURL:tmpUrl error:NULL];
+        if (error) *error = GPArchiveError(@"写入存档备份失败（原有备份未被覆盖）。");
+        return nil;
+    }
+    return @(count);
+}
+
++ (NSString *)importFrom:(NSURL *)url
+                    into:(NSURL *)root
+               profileId:(NSString *)profileId
+             saveSubpath:(NSString *)saveSubpath
+               saveRoots:(NSArray<NSString *> *)saveRoots
+           saveRootFiles:(NSSet<NSString *> *)saveRootFiles
+               overwrite:(BOOL)overwrite
+                   error:(NSError **)error {
+    (void)saveSubpath;
+    if (![self recoverPendingTransactionAtRoot:root profileId:profileId error:error]) return nil;
+    GPArchive *zip = [[GPArchive alloc] initWithURL:url maxEntries:4096 error:error];
+    if (!zip) return nil;
+
+    BOOL hasManifest = zip.entries[kBackupManifest] != nil;
+    BOOL hasMarker   = zip.entries[kBackupMarker] != nil;
+    if (!hasManifest && !hasMarker) {
+        if (error) *error = GPArchiveError(@"存档备份缺少身份清单 (gp-save-manifest.json)，已拒绝无身份备份包。");
+        return nil;
+    }
+
+    NSString *expectedMarker = [profileId stringByAppendingString:@"\n"];
+    if (hasMarker) {
+        NSMutableData *m = [NSMutableData data];
+        if (![zip read:kBackupMarker limit:256 sink:^BOOL(const void *b, NSUInteger n) {
+            [m appendBytes:b length:n]; return YES;
+        } error:error] || ![m isEqualToData:[expectedMarker dataUsingEncoding:NSUTF8StringEncoding]]) {
+            if (error && !*error) *error = GPArchiveError(@"存档备份身份与当前游戏不匹配。");
+            return nil;
+        }
+    }
+
+    NSDictionary *manifestObj = nil;
+    if (hasManifest) {
+        NSMutableData *mData = [NSMutableData data];
+        if (![zip read:kBackupManifest limit:kMaxSaveManifestBytes sink:^BOOL(const void *b, NSUInteger n) {
+            [mData appendBytes:b length:n]; return YES;
+        } error:error]) return nil;
+        id parsed = [NSJSONSerialization JSONObjectWithData:mData options:0 error:NULL];
+        if (![parsed isKindOfClass:NSDictionary.class] ||
+            ![@2 isEqual:parsed[@"schema_version"]] ||
+            ![profileId isEqual:parsed[@"profile_id"]] ||
+            ![parsed[@"files"] isKindOfClass:NSArray.class]) {
+            if (error) *error = GPArchiveError(@"存档备份清单版本或游戏 ID 不匹配。");
+            return nil;
+        }
+        manifestObj = parsed;
+    }
+
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *parent = [root URLByDeletingLastPathComponent];
+    if (![fm createDirectoryAtURL:parent withIntermediateDirectories:YES attributes:nil error:error]) return nil;
+
+    NSString *txId = NSUUID.UUID.UUIDString;
+    NSURL *stageDir = [parent URLByAppendingPathComponent:[NSString stringWithFormat:@".tx-stage-%@-%@", profileId, txId] isDirectory:YES];
+    NSURL *nextDir  = [parent URLByAppendingPathComponent:[NSString stringWithFormat:@".tx-next-%@-%@", profileId, txId] isDirectory:YES];
+    NSURL *prevDir  = [parent URLByAppendingPathComponent:[NSString stringWithFormat:@".tx-prev-%@-%@", profileId, txId] isDirectory:YES];
+    if (![fm createDirectoryAtURL:stageDir withIntermediateDirectories:NO attributes:nil error:error]) return nil;
+
+    BOOL committed = NO;
+    BOOL preserveSnapshotsOnFailure = NO;
+    @try {
+        NSMutableDictionary<NSString *, NSDictionary *> *stagedMeta = [NSMutableDictionary dictionary];
+        uint64_t total = 0;
+        for (NSString *norm in zip.entries) {
+            if ([norm isEqualToString:kBackupManifest] || [norm isEqualToString:kBackupMarker] || [norm hasSuffix:@"-save-backup.txt"])
+                continue;
+            uint64_t size = [zip.entries[norm] unsignedLongLongValue];
+            if (!isAllowedSaveRelPath(norm, saveRoots, saveRootFiles) || size > kBackupLimit - total) {
+                if (error) *error = GPArchiveError([NSString stringWithFormat:@"存档备份包含不允许的相对路径：%@", norm]);
+                return nil;
+            }
+            total += size;
+            NSURL *stagedFile = [stageDir URLByAppendingPathComponent:norm isDirectory:NO];
+            if (![fm createDirectoryAtURL:[stagedFile URLByDeletingLastPathComponent]
+              withIntermediateDirectories:YES attributes:nil error:error]) return nil;
+            int outFd = open(stagedFile.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL, 0644);
+            if (outFd < 0) {
+                if (error) *error = GPArchiveError(@"无法创建暂存存档文件。");
+                return nil;
+            }
+            __block CC_SHA256_CTX shaCtx;
+            CC_SHA256_Init(&shaCtx);
+            __block uint64_t written = 0;
+            BOOL ok = [zip read:norm limit:kBackupLimit sink:^BOOL(const void *b, NSUInteger n) {
+                if (write(outFd, b, n) != (ssize_t)n) return NO;
+                CC_SHA256_Update(&shaCtx, b, (CC_LONG)n);
+                written += n;
+                return YES;
+            } error:error];
+            if (ok && fsync(outFd) != 0) ok = NO;
+            if (close(outFd) != 0) ok = NO;
+            if (!ok || written != size) {
+                if (error && !*error) *error = GPArchiveError([NSString stringWithFormat:@"存档条目损坏：%@", norm]);
+                return nil;
+            }
+            uint8_t dg[CC_SHA256_DIGEST_LENGTH];
+            CC_SHA256_Final(dg, &shaCtx);
+            NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+            for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", dg[i]];
+            stagedMeta[norm] = @{@"url": stagedFile, @"bytes": @(written), @"sha256": hex};
+        }
+
+        if (!stagedMeta.count) {
+            if (error) *error = GPArchiveError(@"备份包中没有有效存档文件。");
+            return nil;
+        }
+        if (manifestObj) {
+            NSArray *mFiles = manifestObj[@"files"];
+            if (mFiles.count != stagedMeta.count) {
+                if (error) *error = GPArchiveError(@"存档清单条目数与实际文件数不一致。");
+                return nil;
+            }
+            for (id row in mFiles) {
+                if (![row isKindOfClass:NSDictionary.class]) {
+                    if (error) *error = GPArchiveError(@"存档清单格式损坏。");
+                    return nil;
+                }
+                NSString *p = normalizeArchiveRel(row[@"path"] ?: @"");
+                NSDictionary *got = stagedMeta[p];
+                if (!got || ![got[@"bytes"] isEqual:row[@"bytes"]] ||
+                    ![[row[@"sha256"] lowercaseString] isEqualToString:got[@"sha256"]]) {
+                    if (error) *error = GPArchiveError([NSString stringWithFormat:@"存档摘要校验失败：%@", p]);
+                    return nil;
+                }
+            }
+        }
+
+        if (![fm createDirectoryAtURL:nextDir withIntermediateDirectories:NO attributes:nil error:error]) return nil;
+        if ([fm fileExistsAtPath:root.path] && !copyTreeSyncedIOS(fm, root, nextDir, 0, error)) return nil;
+
+        NSUInteger added = 0, overwritten = 0, skipped = 0;
+        for (NSString *rel in stagedMeta) {
+            NSURL *srcStaged = stagedMeta[rel][@"url"];
+            NSURL *dst = [nextDir URLByAppendingPathComponent:rel isDirectory:NO];
+            BOOL existed = [fm fileExistsAtPath:dst.path];
+            if (existed && !overwrite) {
+                skipped++;
+                continue;
+            }
+            if (![fm createDirectoryAtURL:[dst URLByDeletingLastPathComponent]
+              withIntermediateDirectories:YES attributes:nil error:error]) return nil;
+            if (existed) [fm removeItemAtURL:dst error:NULL];
+            if (![fm moveItemAtURL:srcStaged toURL:dst error:error]) return nil;
+            if (existed) overwritten++; else added++;
+        }
+
+        NSURL *jf = [parent URLByAppendingPathComponent:[NSString stringWithFormat:@".tx-journal-%@.json", profileId]];
+        if (!writeJournalSyncedIOS(jf, profileId, txId, @"PREPARED", prevDir, nextDir, stageDir, error)) return nil;
+
+        BOOL hadOld = [fm fileExistsAtPath:root.path];
+        if (hadOld && rename(root.fileSystemRepresentation, prevDir.fileSystemRepresentation) != 0) {
+            if (!removeTreeCheckedIOS(fm, jf)) preserveSnapshotsOnFailure = YES;
+            if (error) *error = GPArchiveError(@"无法锁定旧存档目录（原存档完好未改动）。");
+            return nil;
+        }
+        if (rename(nextDir.fileSystemRepresentation, root.fileSystemRepresentation) != 0 ||
+            ![fm fileExistsAtPath:root.path]) {
+            BOOL rolledBack = !hadOld ||
+                (rename(prevDir.fileSystemRepresentation, root.fileSystemRepresentation) == 0 &&
+                 [fm fileExistsAtPath:root.path]);
+            if (!rolledBack) {
+                preserveSnapshotsOnFailure = YES;
+                if (error) *error = GPArchiveError(@"存档快照切换失败且自动回滚受阻；已保留完整旧存档快照与事务日志，当前禁止写入直至恢复成功。");
+                return nil;
+            }
+            if (!removeTreeCheckedIOS(fm, jf)) preserveSnapshotsOnFailure = YES;
+            if (error) *error = GPArchiveError(@"存档快照原子切换失败，已自动回滚并确认原存档完好。");
+            return nil;
+        }
+        committed = YES;
+        (void)writeJournalSyncedIOS(jf, profileId, txId, @"COMMITTED", prevDir, nextDir, stageDir, NULL);
+        BOOL prevCleaned = !hadOld || removeTreeCheckedIOS(fm, prevDir);
+        removeTreeCheckedIOS(fm, stageDir);
+        if (prevCleaned) removeTreeCheckedIOS(fm, jf);
+        return overwrite
+            ? [NSString stringWithFormat:@"已事务恢复 %lu 个新档位，覆盖更新 %lu 个已有档位。", (unsigned long)added, (unsigned long)overwritten]
+            : [NSString stringWithFormat:@"已安全合并 %lu 个空档位；保留跳过 %lu 个已有档位。", (unsigned long)added, (unsigned long)skipped];
+    } @finally {
+        if (!preserveSnapshotsOnFailure) {
+            removeTreeCheckedIOS(fm, stageDir);
+            if (!committed) removeTreeCheckedIOS(fm, nextDir);
+        }
+    }
+}
+@end

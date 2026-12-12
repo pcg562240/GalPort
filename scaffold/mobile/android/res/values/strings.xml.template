@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">__XML_DISPLAY_TITLE__</string>
+    <string name="gp_display_title">__XML_DISPLAY_TITLE__</string>
+    <string name="gp_engine_badge">__XML_PROJECT_SLUG__ Recomp Engine</string>
+    <string name="gp_profile_path">profiles/__XML_GAME_ID__.json</string>
+    <string name="gp_pack_key_material">gp-offline-pack-v1:__XML_GAME_ID__</string>
+    <string name="gp_pack_tag_domain">gp-pak-tag-v1:</string>
+    <string name="gp_save_subpath">__XML_SAVE_SUBPATH__</string>
+    <!-- UX gesture, 9-action quick-bar keys, and capability flags live in gp_ux_generated.xml
+         (generated automatically from config/game.toml by tools/mobile/sync_mobile_config.py). -->
+</resources>

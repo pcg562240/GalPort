@@ -1,0 +1,21 @@
+package __ANDROID_PACKAGE__;
+
+/** Immutable snapshot. Byte counters are 64-bit long so >4 GiB archives never overflow. */
+final class ImportProgress {
+    final String phase, file;
+    final long imported, total, fileBytes, fileTotal;
+    final int fileIndex, fileCount, percent;
+
+    ImportProgress(String phase, String file, long imported, long total,
+                   long fileBytes, long fileTotal, int fileIndex, int fileCount) {
+        this.phase = phase;
+        this.file = file;
+        this.imported = imported;
+        this.total = total;
+        this.fileBytes = fileBytes;
+        this.fileTotal = fileTotal;
+        this.fileIndex = fileIndex;
+        this.fileCount = fileCount;
+        this.percent = total <= 0 ? 0 : (int) Math.min(99, (double) imported * 100 / total);
+    }
+}

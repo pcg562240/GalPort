@@ -1,0 +1,54 @@
+# Game- and device-tier performance policy (v2.0.3 / P2-7).
+# Thresholds derive from the game's native cadence and target device baseline rather than
+# treating a single flagship phone (e.g. Huawei Mate 60 Pro) as the universal minimum.
+schema_version = 1
+
+[cadence]
+target_fps = 60                     # Game native cadence: 30 or 60
+allow_30fps_low_end_tier = true     # 30 FPS legacy-device cap is supported and reported separately (never as 60 FPS)
+frame_budget_ms = 16.67             # 33.33 for 30 FPS, 16.67 for 60 FPS
+static_dialogue_allows_idle = true  # Static text waiting on input is NOT required to spin 60 FPS
+max_deadline_miss_pct = 8.0         # Active dynamic-window frames exceeding 1.5x frame_budget_ms
+max_severe_jank_count = 3           # Steady-dialogue frames exceeding 3.0x frame_budget_ms
+max_dialogue_p99_ms = 66.7          # Steady-dialogue P99 active frame interval budget (~4x 60 FPS budget)
+max_dialogue_active_frame_gap_ms = 250.0          # Max single active mid-window frame-to-frame stall in steady dialogue (60 FPS tier)
+max_dialogue_active_frame_gap_30fps_ms = 400.0    # Low-end 30 FPS tier steady-dialogue max single active frame-to-frame stall
+max_transition_severe_jank_count = 10 # Continuous-transition / cold-archive load spikes (>3.0x budget)
+max_transition_p95_ms = 42.0        # P95 active frame interval during continuous transitions
+max_transition_p99_ms = 150.0       # P99 active frame interval during continuous transitions
+max_transition_active_frame_gap_ms = 500.0        # Max single active mid-window frame-to-frame stall during transitions (60 FPS tier)
+max_transition_active_frame_gap_30fps_ms = 750.0  # Low-end 30 FPS tier transition max single active frame-to-frame stall
+
+[sampling]
+min_duration_sec = 8.0
+recommended_duration_sec = 30.0
+min_repeats = 1
+recommended_repeats = 3
+default_sampling_hz = 1000
+min_effective_samples = 25
+max_dropped_sample_pct = 15.0
+max_unexplained_event_gap_ms = 2500.0  # Reject mid-run event recording dropouts lacking explicit static_wait/idle spans
+max_unexplained_frame_edge_ms = 500.0  # Reject multi-second unrendered active head/tail spans even if heartbeats continue
+
+[diagnostics]
+# Configurable diagnostic budgets (starting alerts with explicit thread/sample denominator;
+# diagnostic aids, not sole proof of user-perceived smoothness).
+createfile_wall_ms_per_sec_warn = 120.0
+mutex_wait_pct_warn = 15.0
+enforce_diagnostic_budgets = true
+
+[devices.baseline_mac]
+platform = "darwin-arm64"
+role = "desktop_baseline"
+max_rss_mb = 2048
+
+[devices.low_end_android]
+platform = "android-arm64-v8a"
+role = "minimum_supported_android"
+reference_note = "Huawei Mate 60 Pro is a 120Hz LTPO reference device, not the minimum supported Android tier"
+max_pss_mb = 1024
+
+[devices.min_ios]
+platform = "ios-arm64"
+role = "minimum_supported_iphone_ipad"
+max_physical_footprint_mb = 1024

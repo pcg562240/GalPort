@@ -1,0 +1,265 @@
+{
+  "schema_version": 2,
+  "fixture_mode": "production_lifter",
+  "description": "Production raw-x86-32 machine-code -> live pcrecomp lifted-C11 differential regression suite (zero hand-written lifted_c; verifies ALU/shift flags, thiscall stack purge + memory write-set, multi-entry stdcall CFG, non-leaf x87 call ring + control/status words, NaN unordered fucompp + live ST(0), and PIT-062 negative semantic regression).",
+  "fixtures": [
+    {
+      "id": "alu_signed_overflow_and_masked_shl",
+      "category": "instruction_flags",
+      "entry_va": "0x00401000",
+      "raw_x86_hex": "B8 FFFFFF7F 83C001 C1E002 C3",
+      "expected_mnemonics": ["mov", "add", "shl", "ret"],
+      "calling_conv": "cdecl",
+      "defined_eflags_mask": "0x000000C5",
+      "initial_state": {
+        "gprs": {"eax": "0x00000000", "ebx": "0x11223344", "esp": "0x00018000"},
+        "eflags": "0x00000202"
+      },
+      "expected_state": {
+        "gprs": {"eax": "0x00000000", "ebx": "0x11223344", "esp": "0x00018000"},
+        "eflags": "0x00000044"
+      }
+    },
+    {
+      "id": "abi_thiscall_stack_purge_and_mem_store",
+      "category": "abi_calling_convention",
+      "entry_va": "0x00402000",
+      "raw_x86_hex": "8B442404 014108 8B4108 C20400",
+      "expected_mnemonics": ["mov", "add", "mov", "ret"],
+      "calling_conv": "thiscall",
+      "defined_eflags_mask": "0x000008D5",
+      "initial_state": {
+        "gprs": {"ecx": "0x00004000", "ebx": "0x55667788", "esp": "0x00017FFC"},
+        "eflags": "0x00000202",
+        "memory_u32": [
+          {"addr": "0x00004008", "value": "0x0000002A"},
+          {"addr": "0x00017FFC", "value": "0x00000008"}
+        ]
+      },
+      "expected_state": {
+        "gprs": {"eax": "0x00000032", "ecx": "0x00004000", "ebx": "0x55667788", "esp": "0x00018000"},
+        "eflags": "0x00000012",
+        "memory_u32": [
+          {"addr": "0x00004008", "value": "0x00000032"}
+        ]
+      }
+    },
+    {
+      "id": "pit051_multi_entry_shared_body_fallthrough",
+      "category": "multi_entry_cfg",
+      "code_segments": [
+        {"va": "0x00403000", "raw_x86_hex": "8B442404 03442408 C20800", "expected_mnemonics": ["mov", "add", "ret"]},
+        {"va": "0x00403020", "raw_x86_hex": "6A0A FF742408 E8D5FFFFFF C20400", "expected_mnemonics": ["push", "push", "call", "ret"]}
+      ],
+      "entry_va": "0x00403020",
+      "calling_conv": "stdcall",
+      "defined_eflags_mask": "0x000008D5",
+      "ignored_memory_ranges": [
+        {
+          "start": "0x00017FE8",
+          "end": "0x00017FF8",
+          "reason": "Transient popped stack slots below final ESP used by push args and internal call return address"
+        }
+      ],
+      "initial_state": {
+        "gprs": {"esp": "0x00017FFC", "esi": "0xCAFE0001"},
+        "eflags": "0x00000202",
+        "memory_u32": [{"addr": "0x00017FFC", "value": "0x00000020"}]
+      },
+      "expected_state": {
+        "gprs": {"eax": "0x0000002A", "esp": "0x00018000", "esi": "0xCAFE0001"},
+        "eflags": "0x00000000"
+      }
+    },
+    {
+      "id": "pit062_x87_non_leaf_ring_preserved",
+      "category": "x87_call_boundary",
+      "compile_defines": ["RECOMP_X87_RING"],
+      "code_segments": [
+        {
+          "va": "0x00404000",
+          "raw_x86_hex": "DBE3 D93D10500000 D90500500000 E81D000000 DEC1 D9150C500000 D81D08500000 DFE0 F6C445 0F94C0 C3",
+          "expected_mnemonics": ["fninit", "fnstcw", "fld", "call", "faddp", "fst", "fcomp", "fnstsw", "test", "sete", "ret"]
+        },
+        {
+          "va": "0x00404030",
+          "raw_x86_hex": "D90504500000 C3",
+          "expected_mnemonics": ["fld", "ret"]
+        }
+      ],
+      "entry_va": "0x00404000",
+      "calling_conv": "cdecl",
+      "defined_eflags_mask": "0x000008C5",
+      "ignored_memory_ranges": [
+        {
+          "start": "0x00017FF0",
+          "end": "0x00017FFC",
+          "reason": "Transient popped stack slot below final ESP used by call 0x00404030 return address"
+        }
+      ],
+      "initial_state": {
+        "gprs": {"eax": "0x00000000", "esp": "0x00018000"},
+        "eflags": "0x00000202",
+        "memory_u32": [
+          {"addr": "0x00005000", "value": "0x41480000"},
+          {"addr": "0x00005004", "value": "0x41F00000"},
+          {"addr": "0x00005008", "value": "0x42200000"},
+          {"addr": "0x0000500C", "value": "0x00000000"},
+          {"addr": "0x00005010", "value": "0x00000000"}
+        ]
+      },
+      "expected_state": {
+        "gprs": {"eax": "0x00000001", "esp": "0x00018000"},
+        "eflags": "0x00000044",
+        "fpu_cw": "0x037F",
+        "x87_depth": 0,
+        "memory_u32": [
+          {"addr": "0x0000500C", "value": "0x422A0000"},
+          {"addr": "0x00005010", "value": "0x0000037F"}
+        ]
+      }
+    },
+    {
+      "id": "x87_nan_unordered_status_word_and_live_st0",
+      "category": "x87_precision_and_status",
+      "compile_defines": ["RECOMP_X87_RING"],
+      "entry_va": "0x00405000",
+      "raw_x86_hex": "DBE3 D90500510000 D90504510000 DAE9 DFE0 F6C444 0F9AC1 D90508510000 C3",
+      "expected_mnemonics": ["fninit", "fld", "fld", "fucompp", "fnstsw", "test", "setp", "fld", "ret"],
+      "calling_conv": "cdecl",
+      "defined_eflags_mask": "0x000008C5",
+      "initial_state": {
+        "gprs": {"eax": "0x00000000", "ecx": "0x00000000", "esp": "0x00018000"},
+        "eflags": "0x00000202",
+        "memory_u32": [
+          {"addr": "0x00005100", "value": "0x7FC00000"},
+          {"addr": "0x00005104", "value": "0x3F800000"},
+          {"addr": "0x00005108", "value": "0x422A0000"}
+        ]
+      },
+      "expected_state": {
+        "gprs": {"eax": "0x00004500", "ecx": "0x00000001", "esp": "0x00018000"},
+        "eflags": "0x00000004",
+        "fpu_cw": "0x037F",
+        "x87_depth": 1,
+        "st0": 42.5,
+        "st0_abs_tol": 1e-9
+      }
+    },
+    {
+      "id": "pit062_x87_dropped_callee_push_negative_regression",
+      "category": "x87_negative_regression",
+      "expect_differential_failure": true,
+      "expected_mismatch_fields": ["eax", "memory"],
+      "compile_defines": ["RECOMP_X87_RING"],
+      "code_segments": [
+        {
+          "va": "0x00404000",
+          "raw_x86_hex": "DBE3 D93D10500000 D90500500000 E81D000000 DEC1 D9150C500000 D81D08500000 DFE0 F6C445 0F94C0 C3",
+          "expected_mnemonics": ["fninit", "fnstcw", "fld", "call", "faddp", "fst", "fcomp", "fnstsw", "test", "sete", "ret"]
+        },
+        {
+          "va": "0x00404030",
+          "raw_x86_hex": "D90504500000 DDD8 C3",
+          "expected_mnemonics": ["fld", "fstp", "ret"]
+        }
+      ],
+      "entry_va": "0x00404000",
+      "calling_conv": "cdecl",
+      "defined_eflags_mask": "0x000008C5",
+      "ignored_memory_ranges": [
+        {
+          "start": "0x00017FF0",
+          "end": "0x00017FFC",
+          "reason": "Transient popped stack slot below final ESP used by call 0x00404030 return address"
+        }
+      ],
+      "initial_state": {
+        "gprs": {"eax": "0x00000000", "esp": "0x00018000"},
+        "eflags": "0x00000202",
+        "memory_u32": [
+          {"addr": "0x00005000", "value": "0x41480000"},
+          {"addr": "0x00005004", "value": "0x41F00000"},
+          {"addr": "0x00005008", "value": "0x42200000"},
+          {"addr": "0x0000500C", "value": "0x00000000"},
+          {"addr": "0x00005010", "value": "0x00000000"}
+        ]
+      },
+      "expected_state": {
+        "gprs": {"eax": "0x00000001", "esp": "0x00018000"},
+        "eflags": "0x00000044",
+        "fpu_cw": "0x037F",
+        "memory_u32": [
+          {"addr": "0x0000500C", "value": "0x422A0000"},
+          {"addr": "0x00005010", "value": "0x0000037F"}
+        ]
+      }
+    },
+    {
+      "id": "mmx_saturation_pmaddwd_wrap_and_packuswb",
+      "category": "mmx_simd_saturation_and_wrap",
+      "description": "Raw IA-32 MMX machine code exercising pmaddwd (-32768*-32768*2 -> 0x80000000 two's-complement wrap), packuswb signed->unsigned byte saturation, paddusb saturation, and emms across ARM64 NEON and scalar backends.",
+      "entry_va": "0x00406000",
+      "raw_x86_hex": "0F6F0500600000 0F6F0D08600000 0FF5C1 0F7F0520600000 0F6F1510600000 0F6F1D18600000 0F67D3 0F7F1528600000 0FDCD2 0F7F1530600000 0F77 C3",
+      "expected_mnemonics": ["movq", "movq", "pmaddwd", "movq", "movq", "movq", "packuswb", "movq", "paddusb", "movq", "emms", "ret"],
+      "calling_conv": "cdecl",
+      "defined_eflags_mask": "0x000008D5",
+      "initial_state": {
+        "gprs": {"eax": "0x00000000", "esp": "0x00018000"},
+        "eflags": "0x00000202",
+        "memory_u32": [
+          {"addr": "0x00006000", "value": "0x80008000"},
+          {"addr": "0x00006004", "value": "0x00027FFF"},
+          {"addr": "0x00006008", "value": "0x80008000"},
+          {"addr": "0x0000600C", "value": "0xFFFE0002"},
+          {"addr": "0x00006010", "value": "0x012CFFF0"},
+          {"addr": "0x00006014", "value": "0x00FF0080"},
+          {"addr": "0x00006018", "value": "0x7FFF8000"},
+          {"addr": "0x0000601C", "value": "0x00000100"}
+        ]
+      },
+      "expected_state": {
+        "gprs": {"eax": "0x00000000", "esp": "0x00018000"},
+        "eflags": "0x00000202",
+        "memory_u32": [
+          {"addr": "0x00006020", "value": "0x80000000"},
+          {"addr": "0x00006024", "value": "0x0000FFFA"},
+          {"addr": "0x00006028", "value": "0xFF80FF00"},
+          {"addr": "0x0000602C", "value": "0x00FFFF00"},
+          {"addr": "0x00006030", "value": "0xFFFFFF00"},
+          {"addr": "0x00006034", "value": "0x00FFFF00"}
+        ]
+      }
+    },
+    {
+      "id": "mmx_pshufw_64bit_shift_and_pmovmskb",
+      "category": "mmx_simd_shift_shuffle_mask",
+      "description": "Raw IA-32 MMX machine code verifying pshufw 0x1B word reversal, psllw with a 64-bit register shift count whose high dword is non-zero (0x0000000100000001 -> zero result, catching 32-bit shift-count truncation), psraw sign fill, and pmovmskb.",
+      "entry_va": "0x00407000",
+      "raw_x86_hex": "0F6F0500700000 0F70C81B 0F6F1508700000 0FF1C2 0F71E104 0FD7C1 0F7F0510700000 0F7F0D18700000 0F77 C3",
+      "expected_mnemonics": ["movq", "pshufw", "movq", "psllw", "psraw", "pmovmskb", "movq", "movq", "emms", "ret"],
+      "calling_conv": "cdecl",
+      "defined_eflags_mask": "0x000008D5",
+      "initial_state": {
+        "gprs": {"eax": "0x00000000", "esp": "0x00018000"},
+        "eflags": "0x00000202",
+        "memory_u32": [
+          {"addr": "0x00007000", "value": "0x80200010"},
+          {"addr": "0x00007004", "value": "0x7FF0FF00"},
+          {"addr": "0x00007008", "value": "0x00000001"},
+          {"addr": "0x0000700C", "value": "0x00000001"}
+        ]
+      },
+      "expected_state": {
+        "gprs": {"eax": "0x0000002D", "esp": "0x00018000"},
+        "eflags": "0x00000202",
+        "memory_u32": [
+          {"addr": "0x00007010", "value": "0x00000000"},
+          {"addr": "0x00007014", "value": "0x00000000"},
+          {"addr": "0x00007018", "value": "0xFFF007FF"},
+          {"addr": "0x0000701C", "value": "0x0001F802"}
+        ]
+      }
+    }
+  ]
+}

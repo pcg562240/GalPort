@@ -1,0 +1,774 @@
+/*
+ * android_entry.c — Generic Android JNI host bridge for Galgame static recompilation ports.
+ *
+ * Responsibilities:
+ *   1. Consumes single-source-of-truth config/generated_ux_config.h and bridges Launcher settings
+ *      (opt-in Dialogue Size %, 60/30 FPS limit, Low-RAM cache budget, custom swipe & quick-bar
+ *      bindings) into win32hle/present.c.
+ *   2. Drives Android ADPF (PerformanceHintManager) with priority-ordered thread TIDs
+ *      ([SDLThread, RenderThread, GuestMainThread, WorkerThreads]), registering/unregistering
+ *      the persistent guest main thread via hle_persistent_guest_thread_hook, and holding a
+ *      JNI LocalRef created inside g_adpf_mtx before unlocking so detach can never dangle.
+ *   3. Responds to Android onTrimMemory / onLowMemory callbacks on older / <=4 GiB RAM devices
+ *      by trimming guest large-allocation and virtual-directory caches immediately.
+ *   4. Routes the collapsible top-right 9-action Quick-Bar (Auto, Skip, Confirm, Context Menu,
+ *      Save, Load, Settings, Return to Title, Quit Game) through hle_present_trigger_quick_action(),
+ *      exposing authoritative skip state, per-action capability queries, and engine quiescence wait.
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <jni.h>
+#include <android/log.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if !defined(__APPLE__)
+#include <sys/syscall.h>
+#endif
+#include <time.h>
+#include <unistd.h>
+#include <SDL2/SDL.h>
+#include "win32hle.h"
+#if defined(__has_include)
+#if __has_include("generated_ux_config.h")
+#include "generated_ux_config.h"
+#endif
+#endif
+
+#define GP_LOG_TAG "__PROJECT_SLUG__-android"
+#define GP_JNI_FN(method) Java___ANDROID_JNI_PREFIX___GameActivity_##method
+
+/* Optional strong adapter override on ELF (Android NDK) or hook pointer on host Mach-O probes;
+ * NULL when unadapted (never fakes dynamic scaling via an unconsumed setenv stub). */
+#if defined(__ELF__)
+extern void ap_set_dialogue_size(const char *percent) __attribute__((weak));
+#else
+void (*ap_set_dialogue_size)(const char *percent) = NULL;
+#endif
+
+__attribute__((weak)) void ap_request_urgent_save_flush(void)
+{
+    if (hle_lifecycle_save_hook) hle_lifecycle_save_hook(1);
+}
+
+static JavaVM *g_jvm;
+static pthread_mutex_t g_adpf_mtx = PTHREAD_MUTEX_INITIALIZER;
+static jobject g_game_activity_ref;
+static jmethodID g_mid_frame_presented;
+static int32_t g_sdl_tid;
+static int32_t g_render_tid;
+static int32_t g_guest_tid;
+/* Bounded 8-slot performance hint list ONLY for Android ADPF PerformanceHintManager */
+static int32_t g_worker_tids[8];
+static int g_worker_tid_count;
+static int g_tids_dirty;
+static uint64_t g_last_adpf_push_ns;
+static uint64_t g_last_present_ts_ns;
+static uint64_t g_max_draw_work_ns;
+
+/* Unbounded session-scoped active worker & data-task accounting for safe lease release (v2.1.3 / T04, v2.1.4 / T01).
+ * Safety lifetime credentials are completely decoupled from the heap-allocated TID/ADPF table so realloc ENOMEM
+ * can never drop active worker accounting or cause premature session quiescence. */
+#define GP_STATIC_WORKER_LEASE_SLOTS 64
+
+typedef struct {
+    int32_t  tid;
+    uint64_t epoch;
+    uint32_t tr_refs;
+    uint32_t adapter_refs;
+} gp_live_worker_entry_t;
+
+static uint64_t g_session_epoch = 1;
+static int g_session_stopping;
+static int g_prespawn_pending_count;
+static int g_closing_refused_leases;
+static int g_tabled_worker_leases;
+static int g_tabled_adapter_leases;
+static int g_static_worker_leases;
+static int g_static_adapter_leases;
+static int g_overflow_unkeyed_worker_leases;
+static int g_overflow_unkeyed_adapter_leases;
+static gp_live_worker_entry_t g_static_leases[GP_STATIC_WORKER_LEASE_SLOTS];
+static int g_active_data_tasks;
+static gp_live_worker_entry_t *g_live_workers;
+static int g_live_worker_count;
+static int g_live_worker_cap;
+
+static int is_guest_workers_and_tasks_idle_locked(void)
+{
+    return (
+        g_guest_tid == 0 &&
+        g_prespawn_pending_count == 0 &&
+        g_closing_refused_leases == 0 &&
+        g_tabled_worker_leases == 0 &&
+        g_tabled_adapter_leases == 0 &&
+        g_static_worker_leases == 0 &&
+        g_static_adapter_leases == 0 &&
+        g_overflow_unkeyed_worker_leases == 0 &&
+        g_overflow_unkeyed_adapter_leases == 0 &&
+        g_live_worker_count == 0 &&
+        g_active_data_tasks == 0
+    );
+}
+
+static int32_t current_linux_tid(void)
+{
+#if defined(__APPLE__)
+    uintptr_t p = (uintptr_t)pthread_self();
+    int32_t tid = (int32_t)((p >> 4) & 0x7fffffffU);
+    return tid > 0 ? tid : 1;
+#elif defined(__BIONIC__)
+    return (int32_t)gettid();
+#else
+    return (int32_t)syscall(__NR_gettid);
+#endif
+}
+
+static void sync_adpf_worker_hints_locked(void)
+{
+    int32_t next_tids[8];
+    int next_n = 0;
+    for (int i = 0; i < g_live_worker_count && next_n < 8; i++) {
+        int32_t wt = g_live_workers[i].tid;
+        if (wt <= 0 || wt == g_sdl_tid || wt == g_render_tid || wt == g_guest_tid) continue;
+        int dup = 0;
+        for (int j = 0; j < next_n; j++) {
+            if (next_tids[j] == wt) { dup = 1; break; }
+        }
+        if (!dup) next_tids[next_n++] = wt;
+    }
+    for (int i = 0; i < GP_STATIC_WORKER_LEASE_SLOTS && next_n < 8; i++) {
+        if (g_static_leases[i].tr_refs == 0 && g_static_leases[i].adapter_refs == 0) continue;
+        int32_t wt = g_static_leases[i].tid;
+        if (wt <= 0 || wt == g_sdl_tid || wt == g_render_tid || wt == g_guest_tid) continue;
+        int dup = 0;
+        for (int j = 0; j < next_n; j++) {
+            if (next_tids[j] == wt) { dup = 1; break; }
+        }
+        if (!dup) next_tids[next_n++] = wt;
+    }
+    int changed = (next_n != g_worker_tid_count) ||
+                  (next_n > 0 && memcmp(g_worker_tids, next_tids, (size_t)next_n * sizeof(int32_t)) != 0);
+    if (changed) {
+        g_worker_tid_count = next_n;
+        if (next_n > 0) memcpy(g_worker_tids, next_tids, (size_t)next_n * sizeof(int32_t));
+        g_tids_dirty = 1;
+    }
+}
+
+static gp_live_worker_entry_t *ensure_live_worker_slot_locked(int32_t tid, uint64_t epoch)
+{
+    uint64_t eff_epoch = epoch ? epoch : g_session_epoch;
+    for (int i = 0; i < g_live_worker_count; i++) {
+        if (g_live_workers[i].tid == tid && g_live_workers[i].epoch == eff_epoch) {
+            return &g_live_workers[i];
+        }
+    }
+    if (g_live_worker_count >= g_live_worker_cap) {
+        int new_cap = g_live_worker_cap ? (g_live_worker_cap * 2) : 16;
+        gp_live_worker_entry_t *grown = (gp_live_worker_entry_t *)realloc(
+            g_live_workers, (size_t)new_cap * sizeof(gp_live_worker_entry_t));
+        if (!grown) return NULL;
+        g_live_workers = grown;
+        g_live_worker_cap = new_cap;
+    }
+    gp_live_worker_entry_t *ent = &g_live_workers[g_live_worker_count++];
+    ent->tid = tid;
+    ent->epoch = eff_epoch;
+    ent->tr_refs = 0;
+    ent->adapter_refs = 0;
+    return ent;
+}
+
+static void acquire_static_or_overflow_lease_locked(int32_t tid, uint64_t eff_epoch, int is_adapter)
+{
+    int free_idx = -1;
+    for (int i = 0; i < GP_STATIC_WORKER_LEASE_SLOTS; i++) {
+        if (g_static_leases[i].tr_refs == 0 && g_static_leases[i].adapter_refs == 0) {
+            if (free_idx < 0) free_idx = i;
+            continue;
+        }
+        if (g_static_leases[i].tid == tid && g_static_leases[i].epoch == eff_epoch) {
+            if (is_adapter) {
+                g_static_leases[i].adapter_refs++;
+                g_static_adapter_leases++;
+            } else {
+                g_static_leases[i].tr_refs++;
+                g_static_worker_leases++;
+            }
+            return;
+        }
+    }
+    if (free_idx >= 0) {
+        g_static_leases[free_idx].tid = tid;
+        g_static_leases[free_idx].epoch = eff_epoch;
+        if (is_adapter) {
+            g_static_leases[free_idx].tr_refs = 0;
+            g_static_leases[free_idx].adapter_refs = 1;
+            g_static_adapter_leases++;
+        } else {
+            g_static_leases[free_idx].tr_refs = 1;
+            g_static_leases[free_idx].adapter_refs = 0;
+            g_static_worker_leases++;
+        }
+        return;
+    }
+    if (is_adapter) {
+        g_overflow_unkeyed_adapter_leases++;
+    } else {
+        g_overflow_unkeyed_worker_leases++;
+    }
+}
+
+static void drop_live_worker_if_unused_locked(int idx)
+{
+    if (idx < 0 || idx >= g_live_worker_count) return;
+    if (g_live_workers[idx].tr_refs == 0 && g_live_workers[idx].adapter_refs == 0) {
+        for (int j = idx; j + 1 < g_live_worker_count; j++) {
+            g_live_workers[j] = g_live_workers[j + 1];
+        }
+        g_live_worker_count--;
+    }
+}
+
+static void release_worker_lease_locked(int32_t tid, uint64_t session_epoch, int is_adapter)
+{
+    for (int i = 0; i < g_live_worker_count; i++) {
+        if (g_live_workers[i].tid == tid && (session_epoch == 0 || g_live_workers[i].epoch == session_epoch)) {
+            if (!is_adapter && g_live_workers[i].tr_refs > 0) {
+                g_live_workers[i].tr_refs--;
+                if (g_tabled_worker_leases > 0) g_tabled_worker_leases--;
+                drop_live_worker_if_unused_locked(i);
+                sync_adpf_worker_hints_locked();
+                return;
+            }
+            if (is_adapter && g_live_workers[i].adapter_refs > 0) {
+                g_live_workers[i].adapter_refs--;
+                if (g_tabled_adapter_leases > 0) g_tabled_adapter_leases--;
+                drop_live_worker_if_unused_locked(i);
+                sync_adpf_worker_hints_locked();
+                return;
+            }
+        }
+    }
+    for (int i = 0; i < GP_STATIC_WORKER_LEASE_SLOTS; i++) {
+        if (g_static_leases[i].tr_refs == 0 && g_static_leases[i].adapter_refs == 0) continue;
+        if (g_static_leases[i].tid == tid && (session_epoch == 0 || g_static_leases[i].epoch == session_epoch)) {
+            if (!is_adapter && g_static_leases[i].tr_refs > 0) {
+                g_static_leases[i].tr_refs--;
+                if (g_static_worker_leases > 0) g_static_worker_leases--;
+                if (g_static_leases[i].tr_refs == 0 && g_static_leases[i].adapter_refs == 0) {
+                    g_static_leases[i].tid = 0;
+                    g_static_leases[i].epoch = 0;
+                }
+                sync_adpf_worker_hints_locked();
+                return;
+            }
+            if (is_adapter && g_static_leases[i].adapter_refs > 0) {
+                g_static_leases[i].adapter_refs--;
+                if (g_static_adapter_leases > 0) g_static_adapter_leases--;
+                if (g_static_leases[i].tr_refs == 0 && g_static_leases[i].adapter_refs == 0) {
+                    g_static_leases[i].tid = 0;
+                    g_static_leases[i].epoch = 0;
+                }
+                sync_adpf_worker_hints_locked();
+                return;
+            }
+        }
+    }
+    if (!is_adapter && g_overflow_unkeyed_worker_leases > 0) {
+        g_overflow_unkeyed_worker_leases--;
+    } else if (is_adapter && g_overflow_unkeyed_adapter_leases > 0) {
+        g_overflow_unkeyed_adapter_leases--;
+    }
+}
+
+__attribute__((weak)) int ap_android_is_session_stopping(uint64_t session_epoch)
+{
+    pthread_mutex_lock(&g_adpf_mtx);
+    int stopping = g_session_stopping || (session_epoch != 0 && session_epoch != g_session_epoch);
+    pthread_mutex_unlock(&g_adpf_mtx);
+    return stopping;
+}
+
+__attribute__((weak)) int ap_android_on_worker_prespawn(uint64_t *out_session_epoch)
+{
+    pthread_mutex_lock(&g_adpf_mtx);
+    if (g_session_stopping) {
+        pthread_mutex_unlock(&g_adpf_mtx);
+        return 0;
+    }
+    g_prespawn_pending_count++;
+    if (out_session_epoch) *out_session_epoch = g_session_epoch;
+    pthread_mutex_unlock(&g_adpf_mtx);
+    return 1;
+}
+
+__attribute__((weak)) void ap_android_on_worker_prespawn_abort(uint64_t session_epoch)
+{
+    pthread_mutex_lock(&g_adpf_mtx);
+    if ((session_epoch == 0 || session_epoch == g_session_epoch) && g_prespawn_pending_count > 0) {
+        g_prespawn_pending_count--;
+    }
+    pthread_mutex_unlock(&g_adpf_mtx);
+}
+
+__attribute__((weak)) int ap_android_on_worker_session_enter(int worker_tid, uint64_t session_epoch, int had_prespawn)
+{
+    int32_t tid = worker_tid > 0 ? (int32_t)worker_tid : current_linux_tid();
+    if (tid <= 0) tid = 1;
+    pthread_mutex_lock(&g_adpf_mtx);
+    uint64_t eff_epoch = session_epoch ? session_epoch : g_session_epoch;
+    if (had_prespawn) {
+        if ((session_epoch == 0 || session_epoch == g_session_epoch) && g_prespawn_pending_count > 0) {
+            g_prespawn_pending_count--;
+        }
+        if (session_epoch != 0 && (g_session_stopping || session_epoch != g_session_epoch)) {
+            /* Refuse guest entry during stopping/stale epoch while keeping safety lease active until thread_finish */
+            g_closing_refused_leases++;
+            pthread_mutex_unlock(&g_adpf_mtx);
+            return 0;
+        }
+    }
+    gp_live_worker_entry_t *ent = ensure_live_worker_slot_locked(tid, eff_epoch);
+    if (ent) {
+        ent->tr_refs++;
+        g_tabled_worker_leases++;
+    } else {
+        acquire_static_or_overflow_lease_locked(tid, eff_epoch, 0);
+    }
+    sync_adpf_worker_hints_locked();
+    pthread_mutex_unlock(&g_adpf_mtx);
+    return 1;
+}
+
+__attribute__((weak)) void ap_android_on_worker_session_exit(int worker_tid, uint64_t session_epoch, int had_prespawn, int entered)
+{
+    int32_t tid = worker_tid > 0 ? (int32_t)worker_tid : current_linux_tid();
+    if (tid <= 0) tid = 1;
+    pthread_mutex_lock(&g_adpf_mtx);
+    if (entered < 0) {
+        if (g_closing_refused_leases > 0) {
+            g_closing_refused_leases--;
+        }
+        pthread_mutex_unlock(&g_adpf_mtx);
+        return;
+    }
+    if (!entered) {
+        if (had_prespawn && (session_epoch == 0 || session_epoch == g_session_epoch) && g_prespawn_pending_count > 0) {
+            g_prespawn_pending_count--;
+        }
+        pthread_mutex_unlock(&g_adpf_mtx);
+        return;
+    }
+    release_worker_lease_locked(tid, session_epoch, 0);
+    pthread_mutex_unlock(&g_adpf_mtx);
+}
+
+__attribute__((weak)) void ap_android_on_worker_thread(int worker_tid)
+{
+    (void)ap_android_on_worker_session_enter(worker_tid, 0, 0);
+}
+
+__attribute__((weak)) void ap_android_on_worker_thread_exit(int worker_tid)
+{
+    ap_android_on_worker_session_exit(worker_tid, 0, 0, 1);
+}
+
+int gp_android_begin_data_task(uint64_t *out_session_epoch)
+{
+    pthread_mutex_lock(&g_adpf_mtx);
+    if (g_session_stopping) {
+        pthread_mutex_unlock(&g_adpf_mtx);
+        return 0;
+    }
+    g_active_data_tasks++;
+    if (out_session_epoch) *out_session_epoch = g_session_epoch;
+    pthread_mutex_unlock(&g_adpf_mtx);
+    return 1;
+}
+
+void gp_android_end_data_task(uint64_t session_epoch)
+{
+    pthread_mutex_lock(&g_adpf_mtx);
+    if ((session_epoch == 0 || session_epoch == g_session_epoch) && g_active_data_tasks > 0) {
+        g_active_data_tasks--;
+    }
+    pthread_mutex_unlock(&g_adpf_mtx);
+}
+
+void gp_android_register_guest_thread(int is_main_guest)
+{
+    int32_t tid = current_linux_tid();
+    if (tid <= 0) return;
+    pthread_mutex_lock(&g_adpf_mtx);
+    if (is_main_guest) {
+        if (g_guest_tid != tid) {
+            g_guest_tid = tid;
+            g_tids_dirty = 1;
+        }
+    } else {
+        /* Always track any already-running OS worker thread so quiescence never turns true early, even on realloc ENOMEM */
+        gp_live_worker_entry_t *ent = ensure_live_worker_slot_locked(tid, g_session_epoch);
+        if (ent) {
+            ent->adapter_refs++;
+            g_tabled_adapter_leases++;
+        } else {
+            acquire_static_or_overflow_lease_locked(tid, g_session_epoch, 1);
+        }
+        sync_adpf_worker_hints_locked();
+    }
+    pthread_mutex_unlock(&g_adpf_mtx);
+}
+
+void gp_android_unregister_guest_thread(int is_main_guest)
+{
+    int32_t tid = current_linux_tid();
+    pthread_mutex_lock(&g_adpf_mtx);
+    if (is_main_guest) {
+        if (g_guest_tid != 0 && (tid <= 0 || g_guest_tid == tid)) {
+            g_guest_tid = 0;
+            g_tids_dirty = 1;
+        }
+    } else if (tid > 0) {
+        release_worker_lease_locked(tid, 0, 1);
+    }
+    pthread_mutex_unlock(&g_adpf_mtx);
+}
+
+static void gp_android_guest_thread_lifecycle(int alive)
+{
+    if (alive) gp_android_register_guest_thread(1);
+    else gp_android_unregister_guest_thread(1);
+}
+
+/* Called on SDL video owner thread right after SDL_RenderPresent() in present.c */
+void ap_android_on_frame_presented(uint64_t draw_work_ns)
+{
+    int32_t tid = current_linux_tid();
+    uint64_t now = hle_mono_ns();
+
+    JavaVM *vm = __atomic_load_n(&g_jvm, __ATOMIC_ACQUIRE);
+    JNIEnv *env = NULL;
+    if (vm && (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) {
+        env = NULL;
+    }
+
+    jobject local_act = NULL;
+    jmethodID mid = NULL;
+    int32_t snap[11];
+    int snap_n = 0;
+    int send_tids = 0;
+    uint64_t report_ns = draw_work_ns;
+
+    pthread_mutex_lock(&g_adpf_mtx);
+    int idle_wakeup = (g_last_present_ts_ns != 0 && (now - g_last_present_ts_ns) > 120000000ull);
+    g_last_present_ts_ns = now;
+    if (tid > 0 && g_sdl_tid != tid) {
+        g_sdl_tid = tid;
+        g_tids_dirty = 1;
+    }
+    if (draw_work_ns > g_max_draw_work_ns) g_max_draw_work_ns = draw_work_ns;
+
+    if (!env && g_jvm) {
+        if ((*g_jvm)->GetEnv(g_jvm, (void **)&env, JNI_VERSION_1_6) != JNI_OK)
+            env = NULL;
+    }
+
+    /* Batch ADPF JNI calls to <= 15 Hz, EXCEPT right after an idle dialogue pause (>=120 ms)
+     * or when thread topology changed so CPU boost engages on the very first tap frame.
+     * Acquire a thread-owned LocalRef INSIDE g_adpf_mtx so concurrent detach DeleteGlobalRef
+     * after unlock can never invalidate the target jobject! */
+    if (env && g_game_activity_ref && g_mid_frame_presented &&
+        (g_tids_dirty || idle_wakeup || now - g_last_adpf_push_ns >= 66000000ull)) {
+        local_act = (*env)->NewLocalRef(env, g_game_activity_ref);
+        if (!local_act) {
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        } else {
+            mid = g_mid_frame_presented;
+            report_ns = g_max_draw_work_ns ? g_max_draw_work_ns : draw_work_ns;
+            g_max_draw_work_ns = 0;
+            g_last_adpf_push_ns = now;
+            if (g_tids_dirty) {
+                /* Priority-ordered TIDs: [SDLThread, RenderThread, GuestMainThread, Workers...] */
+                if (g_sdl_tid > 0) snap[snap_n++] = g_sdl_tid;
+                if (g_render_tid > 0 && g_render_tid != g_sdl_tid) snap[snap_n++] = g_render_tid;
+                if (g_guest_tid > 0 && g_guest_tid != g_sdl_tid && g_guest_tid != g_render_tid)
+                    snap[snap_n++] = g_guest_tid;
+                for (int i = 0; i < g_worker_tid_count && snap_n < 11; i++) {
+                    int32_t wt = g_worker_tids[i];
+                    int dup = 0;
+                    for (int j = 0; j < snap_n; j++) if (snap[j] == wt) { dup = 1; break; }
+                    if (wt > 0 && !dup) snap[snap_n++] = wt;
+                }
+                send_tids = 1;
+                g_tids_dirty = 0;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_adpf_mtx);
+
+    if (!env || !local_act || !mid) {
+        if (env && local_act) (*env)->DeleteLocalRef(env, local_act);
+        return;
+    }
+
+    jintArray j_tids = NULL;
+    if (send_tids && snap_n > 0) {
+        j_tids = (*env)->NewIntArray(env, snap_n);
+        if (j_tids) (*env)->SetIntArrayRegion(env, j_tids, 0, snap_n, snap);
+    }
+    (*env)->CallVoidMethod(env, local_act, mid, (jlong)report_ns, j_tids);
+    if (j_tids) (*env)->DeleteLocalRef(env, j_tids);
+    (*env)->DeleteLocalRef(env, local_act);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
+
+JNIEXPORT void JNICALL
+GP_JNI_FN(nativeAttachPerformanceBridge)(JNIEnv *env, jobject thiz, jint ui_tid, jint render_tid)
+{
+    (void)ui_tid;
+    if (!env || !thiz) return;
+    JavaVM *vm_tmp = NULL;
+    if ((*env)->GetJavaVM(env, &vm_tmp) == JNI_OK && vm_tmp) {
+        __atomic_store_n(&g_jvm, vm_tmp, __ATOMIC_RELEASE);
+    }
+    hle_persistent_guest_thread_hook = gp_android_guest_thread_lifecycle;
+
+    pthread_mutex_lock(&g_adpf_mtx);
+    if (g_game_activity_ref) {
+        (*env)->DeleteGlobalRef(env, g_game_activity_ref);
+        g_game_activity_ref = NULL;
+    }
+    g_mid_frame_presented = NULL;
+
+    jobject gref = (*env)->NewGlobalRef(env, thiz);
+    if (!gref) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        pthread_mutex_unlock(&g_adpf_mtx);
+        return;
+    }
+    jclass cls = (*env)->GetObjectClass(env, thiz);
+    jmethodID mid = cls
+        ? (*env)->GetMethodID(env, cls, "onNativeFramePresented", "(J[I)V")
+        : NULL;
+    if (cls) (*env)->DeleteLocalRef(env, cls);
+    if ((*env)->ExceptionCheck(env) || !mid) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        (*env)->DeleteGlobalRef(env, gref);
+        pthread_mutex_unlock(&g_adpf_mtx);
+        return;
+    }
+    g_game_activity_ref = gref;
+    g_mid_frame_presented = mid;
+    if (render_tid > 0 && g_render_tid != (int32_t)render_tid) {
+        g_render_tid = (int32_t)render_tid;
+    }
+    g_tids_dirty = 1;
+    pthread_mutex_unlock(&g_adpf_mtx);
+}
+
+JNIEXPORT void JNICALL
+GP_JNI_FN(nativeDetachPerformanceBridge)(JNIEnv *env, jobject thiz)
+{
+    (void)thiz;
+    pthread_mutex_lock(&g_adpf_mtx);
+    jobject old_ref = g_game_activity_ref;
+    g_game_activity_ref = NULL;
+    g_mid_frame_presented = NULL;
+    pthread_mutex_unlock(&g_adpf_mtx);
+    if (env && old_ref) {
+        (*env)->DeleteGlobalRef(env, old_ref);
+    }
+}
+
+JNIEXPORT void JNICALL
+GP_JNI_FN(nativeConfigureRuntime)(JNIEnv *env, jclass cls,
+                                  jstring j_user_dir,
+                                  jint dialogue_pct,
+                                  jint fps_limit,
+                                  jint cache_budget_mb,
+                                  jint swipe_left_action,
+                                  jint swipe_right_action)
+{
+    (void)cls;
+    pthread_mutex_lock(&g_adpf_mtx);
+    if (g_session_stopping && is_guest_workers_and_tasks_idle_locked()) {
+        g_session_epoch++;
+        g_session_stopping = 0;
+    }
+    pthread_mutex_unlock(&g_adpf_mtx);
+#ifdef GP_GENERATED_UX_CONFIG_H
+    gp_apply_generated_ux_config();
+#endif
+    hle_persistent_guest_thread_hook = gp_android_guest_thread_lifecycle;
+
+    if (j_user_dir) {
+        const char *ud = (*env)->GetStringUTFChars(env, j_user_dir, NULL);
+        if (ud && *ud) {
+            setenv("GP_USER_DATA_DIR", ud, 1);
+            setenv("AP_USER_DATA_DIR", ud, 1);
+        }
+        if (ud) (*env)->ReleaseStringUTFChars(env, j_user_dir, ud);
+    }
+
+    char buf[32];
+    int pct = (dialogue_pct == 115 || dialogue_pct == 130) ? (int)dialogue_pct : 100;
+    int scale_applied = 0;
+    if (ap_set_dialogue_size) {
+        snprintf(buf, sizeof buf, "%d", pct);
+        ap_set_dialogue_size(buf);
+        scale_applied = 1;
+    } else if (hle_is_dialogue_scale_supported()) {
+        scale_applied = (hle_apply_dialogue_size_pct(pct) > 0);
+    }
+
+    int fps = (fps_limit == 30) ? 30 : 60;
+    snprintf(buf, sizeof buf, "%d", fps);
+    setenv("AP_FPS_LIMIT", buf, 1);
+    hle_present_set_fps_limit(fps);
+
+    /* Low-end / older device memory tiering (<=4 GiB RAM devices pass 48 MiB budget) */
+    if (cache_budget_mb >= 16 && cache_budget_mb <= 512) {
+        snprintf(buf, sizeof buf, "%d", (int)cache_budget_mb);
+        setenv("HLE_LARGE_CACHE_MB", buf, 1);
+        hle_mem_set_cache_policy(24, (uint32_t)cache_budget_mb * 1024u * 1024u, 32u * 1024u * 1024u);
+    }
+
+    hle_present_set_swipe_actions((int)swipe_left_action, (int)swipe_right_action);
+    __android_log_print(ANDROID_LOG_INFO, GP_LOG_TAG,
+                        "configured runtime: fps=%d dialogue=%d%%(supported=%d) cache=%dMB swipe=(%d,%d)",
+                        fps, pct, scale_applied, (int)cache_budget_mb,
+                        (int)swipe_left_action, (int)swipe_right_action);
+}
+
+JNIEXPORT jint JNICALL
+GP_JNI_FN(nativeIsDialogueScaleSupported)(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    pthread_mutex_lock(&g_adpf_mtx);
+    if (g_session_stopping && is_guest_workers_and_tasks_idle_locked()) {
+        g_session_epoch++;
+        g_session_stopping = 0;
+    }
+    pthread_mutex_unlock(&g_adpf_mtx);
+#ifdef GP_GENERATED_UX_CONFIG_H
+    gp_apply_generated_ux_config();
+#endif
+    return (jint)((ap_set_dialogue_size != NULL) || hle_is_dialogue_scale_supported());
+}
+
+JNIEXPORT void JNICALL
+GP_JNI_FN(nativeBindQuickKey)(JNIEnv *env, jclass cls, jint action, jstring j_key_name)
+{
+    (void)cls;
+    if (!j_key_name) return;
+    const char *k = (*env)->GetStringUTFChars(env, j_key_name, NULL);
+    if (k && *k) {
+        int sc = hle_present_scancode_from_name(k);
+        if (sc > 0) hle_present_set_quick_scancode((int)action, sc);
+    }
+    if (k) (*env)->ReleaseStringUTFChars(env, j_key_name, k);
+}
+
+JNIEXPORT void JNICALL
+GP_JNI_FN(nativeSetActionSupported)(JNIEnv *env, jclass cls, jint action, jint supported)
+{
+    (void)env;
+    (void)cls;
+    hle_present_set_action_supported((int)action, (int)supported);
+}
+
+JNIEXPORT jint JNICALL
+GP_JNI_FN(nativeIsActionSupported)(JNIEnv *env, jclass cls, jint action)
+{
+    (void)env;
+    (void)cls;
+    return (jint)hle_present_is_action_supported((int)action);
+}
+
+JNIEXPORT jint JNICALL
+GP_JNI_FN(nativeIsSkipActive)(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    return (jint)hle_present_is_skip_active();
+}
+
+JNIEXPORT jint JNICALL
+GP_JNI_FN(nativeQuickAction)(JNIEnv *env, jclass cls, jint action)
+{
+    (void)env;
+    (void)cls;
+    return (jint)hle_present_trigger_quick_action((int)action);
+}
+
+JNIEXPORT void JNICALL
+GP_JNI_FN(nativeFlushSaves)(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    ap_request_urgent_save_flush();
+}
+
+static int is_engine_fully_quiescent(void)
+{
+    pthread_mutex_lock(&g_adpf_mtx);
+    int guest_gone = is_guest_workers_and_tasks_idle_locked();
+    pthread_mutex_unlock(&g_adpf_mtx);
+    return hle_present_is_quiescent() && guest_gone;
+}
+
+JNIEXPORT jint JNICALL
+GP_JNI_FN(nativeIsEngineQuiescent)(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    return (jint)(is_engine_fully_quiescent() ? 1 : 0);
+}
+
+JNIEXPORT jint JNICALL
+GP_JNI_FN(nativeAwaitEngineQuiescent)(JNIEnv *env, jclass cls, jint timeout_ms)
+{
+    (void)env;
+    (void)cls;
+    pthread_mutex_lock(&g_adpf_mtx);
+    g_session_stopping = 1;
+    pthread_mutex_unlock(&g_adpf_mtx);
+    (void)hle_present_trigger_quick_action(HLE_QA_SKIP_OFF);
+    ap_request_urgent_save_flush();
+    hle_present_close();
+
+    int budget_ms = timeout_ms > 0 ? (int)timeout_ms : 0;
+    int waited = 0;
+    for (;;) {
+        if (is_engine_fully_quiescent()) return 1;
+        if (waited >= budget_ms) break;
+        struct timespec ts = { 0, 5000000L }; /* 5 ms */
+        nanosleep(&ts, NULL);
+        waited += 5;
+    }
+    /* Unified completion predicate on timeout exit: never succeed while guest thread is still alive (T03 / R04). */
+    return (jint)(is_engine_fully_quiescent() ? 1 : 0);
+}
+
+JNIEXPORT void JNICALL
+GP_JNI_FN(nativeOnTrimMemory)(JNIEnv *env, jclass cls, jint level)
+{
+    (void)env;
+    (void)cls;
+    /* Aggressive cache trim on RUNNING_LOW (>=10) / BACKGROUND (>=40) for older low-RAM devices */
+    uint32_t target = (level >= 10) ? 0u : (16u * 1024u * 1024u);
+    (void)hle_mem_trim_cache(target);
+    if (level >= 15) (void)hle_path_trim_cache(0u);
+}

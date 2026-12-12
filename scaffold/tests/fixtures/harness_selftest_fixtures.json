@@ -1,0 +1,47 @@
+{
+  "schema_version": 2,
+  "fixture_mode": "harness_selftest_only",
+  "description": "Comparator & framework unit-test fixtures ONLY (hand-written C snippets to verify comparator detection of unobserved GPR/memory clobbers and negative semantic mismatches; NEVER counted as production lifter verification).",
+  "fixtures": [
+    {
+      "id": "harness_comparator_positive_baseline",
+      "category": "harness_unit_test",
+      "fixture_mode": "harness_selftest_only",
+      "entry_va": "0x00401000",
+      "raw_x86_hex": "B8 FFFFFF7F 83C001 C1E002 C3",
+      "expected_mnemonics": ["mov", "add", "shl", "ret"],
+      "defined_eflags_mask": "0x000000C5",
+      "initial_state": {
+        "gprs": {"eax": "0x00000000", "ebx": "0x12345678", "esp": "0x00018000"},
+        "eflags": "0x00000002"
+      },
+      "expected_state": {
+        "gprs": {"eax": "0x00000000", "ebx": "0x12345678", "esp": "0x00018000"},
+        "eflags": "0x00000044"
+      },
+      "entry_symbol": "sub_00401000_harness",
+      "lifted_c": "void sub_00401000_harness(void) {\n    g_eax = 0x7FFFFFFFu;\n    g_eflags = flags_add32(g_eax, 1u, &g_eax);\n    g_eflags = flags_shl32(g_eax, 2u, g_eflags, &g_eax);\n    (void)POP32(g_esp);\n}\n"
+    },
+    {
+      "id": "harness_comparator_catches_unobserved_ebx_and_mem_clobber",
+      "category": "harness_negative_unit_test",
+      "fixture_mode": "harness_selftest_only",
+      "expect_differential_failure": true,
+      "expected_mismatch_fields": ["ebx", "memory"],
+      "entry_va": "0x00401000",
+      "raw_x86_hex": "B8 FFFFFF7F 83C001 C1E002 C3",
+      "expected_mnemonics": ["mov", "add", "shl", "ret"],
+      "defined_eflags_mask": "0x000000C5",
+      "initial_state": {
+        "gprs": {"eax": "0x00000000", "ebx": "0x00000000", "esp": "0x00018000"},
+        "eflags": "0x00000002"
+      },
+      "expected_state": {
+        "gprs": {"eax": "0x00000000", "esp": "0x00018000"},
+        "eflags": "0x00000044"
+      },
+      "entry_symbol": "sub_00401000_clobber",
+      "lifted_c": "void sub_00401000_clobber(void) {\n    g_eax = 0x7FFFFFFFu;\n    g_eflags = flags_add32(g_eax, 1u, &g_eax);\n    g_eflags = flags_shl32(g_eax, 2u, g_eflags, &g_eax);\n    g_ebx = 0xDEADBEEFu;\n    WMEM32(0x4000u, 0x0BADF00Du);\n    (void)POP32(g_esp);\n}\n"
+    }
+  ]
+}

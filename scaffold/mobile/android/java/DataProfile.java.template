@@ -1,0 +1,189 @@
+package __ANDROID_PACKAGE__;
+
+import android.content.Context;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+/** Size, SHA-256, archive-encoding, and explicit save-scope contract for game runtime files. */
+final class DataProfile {
+    static final class Item {
+        final String name, sha256;
+        final long bytes;
+        final boolean required;
+
+        Item(JSONObject json) throws JSONException, IOException {
+            name = Normalizer.normalize(json.getString("name").replace('\\', '/'), Normalizer.Form.NFC);
+            sha256 = json.getString("sha256").toLowerCase(Locale.ROOT);
+            bytes = json.getLong("bytes");
+            required = json.optBoolean("required", true);
+            if (!validRelativePath(name) || !sha256.matches("[a-f0-9]{64}") || bytes < 0) {
+                throw new IOException("Invalid resource contract entry: " + name);
+            }
+        }
+    }
+
+    static final int MAX_RESOURCE_PATH_SEGMENTS = 6;
+    static final int MAX_SAVE_PATH_SEGMENTS = 32;
+
+    private static boolean validRelativePathWithLimit(String p, int maxSegments) {
+        if (p == null || p.isEmpty() || p.startsWith("/") || p.endsWith("/") || p.indexOf('\\') >= 0) {
+            return false;
+        }
+        String[] parts = p.split("/");
+        if (parts.length > maxSegments) return false;
+        for (String seg : parts) {
+            if (seg.isEmpty() || seg.equals(".") || seg.equals("..")) return false;
+            for (int i = 0; i < seg.length(); ) {
+                int cp = seg.codePointAt(i);
+                i += Character.charCount(cp);
+                if (Character.isISOControl(cp) || cp == ':' || cp == '*' || cp == '?'
+                        || cp == '"' || cp == '<' || cp == '>' || cp == '|') {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /** Strict 6-segment relative path rule for game runtime resource contracts. */
+    static boolean validRelativePath(String p) {
+        return validRelativePathWithLimit(p, MAX_RESOURCE_PATH_SEGMENTS);
+    }
+
+    /** Shared relative path rule for save backup export AND restore (supports >=7-segment save trees). */
+    static boolean validSaveRelativePath(String p) {
+        return validRelativePathWithLimit(p, MAX_SAVE_PATH_SEGMENTS);
+    }
+
+    static String normalizeRelDir(String raw) throws IOException {
+        String clean = Normalizer.normalize(raw.replace('\\', '/').trim(), Normalizer.Form.NFC);
+        while (clean.startsWith("/")) clean = clean.substring(1);
+        while (clean.endsWith("/")) clean = clean.substring(0, clean.length() - 1);
+        if (!validRelativePathWithLimit(clean, MAX_SAVE_PATH_SEGMENTS - 1)) {
+            throw new IOException("Invalid save directory scope: " + raw);
+        }
+        return clean;
+    }
+
+    static String normalizeRootFile(String raw) throws IOException {
+        String clean = Normalizer.normalize(raw.replace('\\', '/').trim(), Normalizer.Form.NFC);
+        if (clean.indexOf('/') >= 0 || !validRelativePath(clean)) {
+            throw new IOException("Invalid root save/config filename: " + raw);
+        }
+        return clean;
+    }
+
+    final String id;
+    final String displayName;
+    final String entryExe;
+    final String originalJaExe;
+    final String profileAsset;
+    final String packKeyMaterial;
+    final String packTagDomain;
+    final String saveSubpath;
+    final String archiveEncoding;
+    final Set<String> saveRoots;
+    final Set<String> saveRootFiles;
+    final Map<String, Item> files = new LinkedHashMap<>();
+
+    private static String optResString(Context c, String resName, String fallback) {
+        int id = c.getResources().getIdentifier(resName, "string", c.getPackageName());
+        return id != 0 ? c.getString(id) : fallback;
+    }
+
+    DataProfile(Context context) throws IOException, JSONException {
+        profileAsset = optResString(context, "gp_profile_path", "profiles/__GAME_ID_RAW__.json");
+        packKeyMaterial = optResString(context, "gp_pack_key_material", "gp-offline-pack-v1:__GAME_ID_RAW__");
+        packTagDomain = optResString(context, "gp_pack_tag_domain", "gp-pak-tag-v1:");
+        String fallbackSaveSub = optResString(context, "gp_save_subpath", "Save");
+
+        JSONObject json;
+        try (InputStream in = context.getAssets().open(profileAsset)) {
+            json = new JSONObject(readText(in, 1048576));
+        }
+        int schema = json.optInt("schema", json.optInt("schema_version", 1));
+        if (schema != 1) throw new IOException("Unsupported resource contract schema: " + schema);
+        id = json.getString("profile_id");
+        displayName = json.optString("title", optResString(context, "gp_display_title", id));
+        entryExe = Normalizer.normalize(json.getString("entry_exe"), Normalizer.Form.NFC);
+        originalJaExe = Normalizer.normalize(json.optString("original_ja_exe", ""), Normalizer.Form.NFC);
+        saveSubpath = normalizeRelDir(json.optString("save_subpath", fallbackSaveSub));
+        archiveEncoding = json.optString("archive_encoding", "auto").trim().toLowerCase(Locale.ROOT);
+
+        LinkedHashSet<String> roots = new LinkedHashSet<>();
+        roots.add(saveSubpath);
+        JSONArray customRoots = json.optJSONArray("save_roots");
+        if (customRoots != null) {
+            for (int i = 0; i < customRoots.length(); i++) {
+                roots.add(normalizeRelDir(customRoots.getString(i)));
+            }
+        } else {
+            roots.add("Save");
+            roots.add("save");
+            roots.add("savedata");
+            roots.add("overlay");
+        }
+        saveRoots = Collections.unmodifiableSet(roots);
+
+        LinkedHashSet<String> rootFiles = new LinkedHashSet<>();
+        for (String key : new String[] {"save_root_files", "config_files"}) {
+            JSONArray arr = json.optJSONArray(key);
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    rootFiles.add(normalizeRootFile(arr.getString(i)));
+                }
+            }
+        }
+        saveRootFiles = Collections.unmodifiableSet(rootFiles);
+
+        JSONArray rows = json.optJSONArray("files");
+        if (rows != null) {
+            for (int i = 0; i < rows.length(); i++) {
+                Item item = new Item(rows.getJSONObject(i));
+                if (files.put(item.name, item) != null) {
+                    throw new IOException("Duplicate profile entry: " + item.name);
+                }
+            }
+        }
+    }
+
+    boolean isAllowedSaveRelativePath(String normPath) {
+        if (!validSaveRelativePath(normPath)) return false;
+        if (normPath.indexOf('/') < 0) {
+            return saveRootFiles.contains(normPath);
+        }
+        for (String root : saveRoots) {
+            if (normPath.startsWith(root + "/")) return true;
+        }
+        return false;
+    }
+
+    long requiredBytes() {
+        long n = 0;
+        for (Item item : files.values()) if (item.required) n = Math.addExact(n, item.bytes);
+        return n;
+    }
+
+    static String readText(InputStream in, int limit) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            if (out.size() + n > limit) throw new IOException("Metadata too large");
+            out.write(buf, 0, n);
+        }
+        return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    }
+}

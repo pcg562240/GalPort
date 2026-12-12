@@ -1,0 +1,57 @@
+plugins {
+    id("com.android.application")
+}
+
+val sdlJavaDir = providers.environmentVariable("SDL2_JAVA_SRC").orNull
+
+android {
+    namespace = "__ANDROID_PACKAGE__"
+    compileSdk = 35
+    ndkVersion = providers.environmentVariable("ANDROID_NDK_VERSION").getOrElse("27.1.12297006")
+
+    defaultConfig {
+        applicationId = "__ANDROID_PACKAGE__"
+        minSdk = 28
+        targetSdk = 35
+        versionCode = 1
+        versionName = "1.0.0"
+
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
+        externalNativeBuild {
+            cmake {
+                arguments += listOf(
+                    "-DANDROID_STL=c++_shared",
+                    "-DGP_PROJECT_SLUG=__PROJECT_SLUG__",
+                    "-DGP_GAME_ID=__GAME_ID_RAW__"
+                )
+            }
+        }
+    }
+
+    sourceSets {
+        getByName("main") {
+            if (!sdlJavaDir.isNullOrBlank()) {
+                java.srcDir(sdlJavaDir)
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
+    }
+}

@@ -1,0 +1,28 @@
+{
+  "min_sdk": 28,
+  "abi": "arm64-v8a",
+  "allow_permissions": false,
+  "require_release": true,
+  "entry_lib": "libmain.so",
+  "require_entry_links_all": true,
+  "required_ffmpeg_decoders": [],
+  "libs": [
+    "libmain.so",
+    "libSDL2.so",
+    "libSDL2_ttf.so",
+    "libavformat.so",
+    "libavcodec.so",
+    "libavutil.so",
+    "libswscale.so",
+    "libswresample.so",
+    "libiconv.so"
+  ],
+  "flavors": {
+    "__GAME_ID__": {
+      "app_id": "org.galport.__GAME_ID__",
+      "expected_assets": [
+        "assets/profiles/__GAME_ID__.json"
+      ]
+    }
+  }
+}

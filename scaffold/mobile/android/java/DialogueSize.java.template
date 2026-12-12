@@ -1,0 +1,24 @@
+package __ANDROID_PACKAGE__;
+
+import android.content.Context;
+
+final class DialogueSize {
+    static final String EXTRA = "dialogue_size_percent";
+    static final int DEFAULT = 100;
+    static final int[] CHOICES = {DEFAULT, 115, 130};
+
+    private DialogueSize() {}
+
+    static int normalize(int value) {
+        for (int choice : CHOICES) if (value == choice) return value;
+        return DEFAULT;
+    }
+
+    static int read(Context context) {
+        return normalize(context.getSharedPreferences("display", Context.MODE_PRIVATE).getInt(EXTRA, DEFAULT));
+    }
+
+    static void write(Context context, int value) {
+        context.getSharedPreferences("display", Context.MODE_PRIVATE).edit().putInt(EXTRA, normalize(value)).apply();
+    }
+}

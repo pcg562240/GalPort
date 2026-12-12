@@ -1,0 +1,835 @@
+package __ANDROID_PACKAGE__;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.Intent;
+import android.content.res.Configuration;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import java.io.File;
+import java.io.IOException;
+import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Cute pastel scrapbook / craft-paper Launcher Activity:
+ *   - High-Definition Game Main Visual (`LauncherTheme.HeroScene`)
+ *   - Dialogue Font Size (100% / 115% / 130%)
+ *   - Frame-Rate Mode (60 FPS smooth / 30 FPS older-device cooling & power-save)
+ *   - Top-Right Quick-Bar Visibility Toggle (Show / Hide `☰ 快捷栏`)
+ *   - Import Game Folder (SAF), Import Encrypted Offline Pack (`.PAK` / `.ZIP64`),
+ *     Export Save Backup (`.ZIP`), and Restore Save Backup (safe merge or overwrite).
+ */
+public final class MainActivity extends Activity {
+    private static final int REQ_TREE = 1001;
+    private static final int REQ_PAK = 1002;
+    private static final int REQ_SAVE_EXPORT = 1003;
+    private static final int REQ_SAVE_IMPORT = 1004;
+
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private Future<?> activeTask;
+    private AtomicBoolean cancelFlag;
+    private AlertDialog progressDialog;
+
+    private DataProfile profile;
+    private ScrollView scrollView;
+    private LinearLayout rootCanvas;
+    private LinearLayout leftColumn, rightColumn;
+    private FrameLayout headerCard;
+    private TextView statusPill;
+    private LauncherTheme.HeroScene heroScene;
+    private LauncherTheme.Action playBtn, originalBtn;
+    private StickerGrid dataGrid, saveGrid, optGrid;
+    private LauncherTheme.Action importDirBtn, importPakBtn, exportSaveBtn, restoreSaveBtn;
+    private LauncherTheme.Action fontBtn, fpsBtn, quickBarBtn;
+    private LinearLayout guideCard;
+    private TextView footView;
+
+    private boolean working;
+    private boolean restoreOverwriteMode;
+    private int spreadModeState = -1;
+
+    /** Equal-height 2-column card row without nested layout weights. */
+    private static final class StickerGrid extends ViewGroup {
+        private final int gap;
+
+        StickerGrid(Activity c, View left, View right) {
+            super(c);
+            gap = LauncherTheme.dp(c, 8);
+            addView(left);
+            if (right != null) addView(right);
+        }
+
+        @Override protected void onMeasure(int ws, int hs) {
+            int w = MeasureSpec.getSize(ws);
+            int count = getChildCount();
+            if (count == 1) {
+                View v = getChildAt(0);
+                v.measure(MeasureSpec.makeMeasureSpec(Math.max(1, w), MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+                int h = v.getMeasuredHeight();
+                v.measure(MeasureSpec.makeMeasureSpec(Math.max(1, w), MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
+                setMeasuredDimension(w, h);
+                return;
+            }
+            int cw1 = Math.max(1, (w - gap) / 2);
+            int cw2 = Math.max(1, w - gap - cw1);
+            View c1 = getChildAt(0), c2 = getChildAt(1);
+            c1.measure(MeasureSpec.makeMeasureSpec(cw1, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+            c2.measure(MeasureSpec.makeMeasureSpec(cw2, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+            int rowH = Math.max(c1.getMeasuredHeight(), c2.getMeasuredHeight());
+            c1.measure(MeasureSpec.makeMeasureSpec(cw1, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(rowH, MeasureSpec.EXACTLY));
+            c2.measure(MeasureSpec.makeMeasureSpec(cw2, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(rowH, MeasureSpec.EXACTLY));
+            setMeasuredDimension(w, rowH);
+        }
+
+        @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            int w = r - l, h = b - t;
+            if (getChildCount() == 1) {
+                getChildAt(0).layout(0, 0, w, h);
+                return;
+            }
+            int cw1 = (w - gap) / 2;
+            getChildAt(0).layout(0, 0, cw1, h);
+            getChildAt(1).layout(cw1 + gap, 0, w, h);
+        }
+    }
+
+    private String resStr(String name, String fallback) {
+        int id = getResources().getIdentifier(name, "string", getPackageName());
+        return id != 0 ? getString(id) : fallback;
+    }
+
+    private int resInt(String name, int fallback) {
+        int id = getResources().getIdentifier(name, "integer", getPackageName());
+        return id != 0 ? getResources().getInteger(id) : fallback;
+    }
+
+    private boolean isDialogueScaleSupported() {
+        return resInt("gp_cap_dialogue_font_scale", 0) != 0;
+    }
+
+    @Override protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().getDecorView().setBackgroundColor(LauncherTheme.PAGE);
+        try {
+            profile = new DataProfile(this);
+        } catch (Exception ex) {
+            TextView err = new TextView(this);
+            err.setText("无法加载游戏配置清单：" + ex.getMessage());
+            err.setPadding(48, 96, 48, 48);
+            setContentView(err);
+            return;
+        }
+
+        AppSession bootSession = null;
+        try {
+            bootSession = AppSession.acquire(this);
+        } catch (IOException ignored) {}
+        if (bootSession != null) {
+            try {
+                SaveBackup.recoverPendingTransaction(this, profile);
+                pendingRecoveryError = null;
+            } catch (Exception recEx) {
+                pendingRecoveryError = recEx.getMessage() != null ? recEx.getMessage() : "存档事务尚未完成恢复";
+            } finally {
+                bootSession.close();
+            }
+        }
+
+        scrollView = new ScrollView(this);
+        scrollView.setFillViewport(true);
+        scrollView.setBackground(new LauncherTheme.Paper(this, LauncherTheme.PAGE, 0, 0));
+        if (Build.VERSION.SDK_INT >= 29) scrollView.setForceDarkAllowed(false);
+
+        rootCanvas = new LinearLayout(this);
+        rootCanvas.setGravity(Gravity.CENTER);
+        int pad = LauncherTheme.dp(this, 14);
+        rootCanvas.setPadding(pad, pad, pad, pad);
+        scrollView.addView(rootCanvas, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        scrollView.setOnApplyWindowInsetsListener((v, insets) -> {
+            int l = pad, t = pad, r = pad, b = pad;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets sys = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                l += sys.left; t += sys.top; r += sys.right; b += sys.bottom;
+            } else {
+                l += insets.getSystemWindowInsetLeft();
+                t += insets.getSystemWindowInsetTop();
+                r += insets.getSystemWindowInsetRight();
+                b += insets.getSystemWindowInsetBottom();
+            }
+            rootCanvas.setPadding(l, t, r, b);
+            return insets;
+        });
+
+        buildCards();
+        setContentView(scrollView);
+        applyLauncherMode();
+        refreshState();
+    }
+
+    private void buildCards() {
+        int dp8 = LauncherTheme.dp(this, 8);
+
+        /* 1. Header Card with angled washi tapes & stars */
+        headerCard = new FrameLayout(this);
+        headerCard.setBackground(new LauncherTheme.Paper(this, 0xfff8ecd5, 0xffceab79, LauncherTheme.dp(this, 20)));
+        LinearLayout headerBox = new LinearLayout(this);
+        headerBox.setOrientation(LinearLayout.VERTICAL);
+        headerBox.setGravity(Gravity.CENTER_HORIZONTAL);
+        int hp = LauncherTheme.dp(this, 12);
+        headerBox.setPadding(hp, LauncherTheme.dp(this, 11), hp, LauncherTheme.dp(this, 11));
+
+        TextView badge = new TextView(this);
+        badge.setText(resStr("gp_engine_badge", "Galport Static Recomp"));
+        badge.setTextColor(LauncherTheme.INK);
+        badge.setTypeface(LauncherTheme.font(true));
+        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        badge.setGravity(Gravity.CENTER);
+        headerBox.addView(badge);
+
+        TextView sub = new TextView(this);
+        sub.setText(profile.displayName);
+        sub.setTextColor(LauncherTheme.INK);
+        sub.setTypeface(LauncherTheme.font(true));
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        sub.setGravity(Gravity.CENTER);
+        sub.setBackground(new LauncherTheme.Paper(this, 0xffffe5ea, 0xffc66c7f, LauncherTheme.dp(this, 10)));
+        sub.setPadding(LauncherTheme.dp(this, 14), LauncherTheme.dp(this, 4),
+            LauncherTheme.dp(this, 14), LauncherTheme.dp(this, 4));
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = LauncherTheme.dp(this, 5);
+        headerBox.addView(sub, subLp);
+
+        headerCard.addView(headerBox);
+        headerCard.addView(new LauncherTheme.HeaderDecor(this), new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        /* 2. Status Pill */
+        statusPill = new TextView(this);
+        statusPill.setTextColor(0xff25523b);
+        statusPill.setTypeface(LauncherTheme.font(true));
+        statusPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        statusPill.setGravity(Gravity.CENTER);
+        statusPill.setBackground(new LauncherTheme.Paper(this, LauncherTheme.CARDS[0][0],
+            LauncherTheme.CARDS[0][1], LauncherTheme.dp(this, 15)));
+        statusPill.setPadding(LauncherTheme.dp(this, 14), LauncherTheme.dp(this, 6),
+            LauncherTheme.dp(this, 14), LauncherTheme.dp(this, 6));
+
+        /* 3. High-Definition Game Main Visual */
+        heroScene = new LauncherTheme.HeroScene(this, profile.displayName);
+
+        /* 4. Primary Play Button & 4 Data/Save Sticker Cards */
+        playBtn = new LauncherTheme.Action(this, "启动游戏", "校验就绪后一键进入",
+            LauncherTheme.Mark.PLAY, LauncherTheme.CARDS[5], true);
+        playBtn.setOnClickListener(v -> launchGame(null));
+        originalBtn = new LauncherTheme.Action(this, "启动原版游戏（日文）", "",
+            LauncherTheme.Mark.PLAY, LauncherTheme.CARDS[0], false);
+        originalBtn.setOnClickListener(v -> playOriginal());
+
+        importDirBtn = new LauncherTheme.Action(this, "导入游戏文件夹", "选择完整解压目录",
+            LauncherTheme.Mark.FOLDER, LauncherTheme.CARDS[1], false);
+        importDirBtn.setOnClickListener(v -> pickFolder());
+
+        importPakBtn = new LauncherTheme.Action(this, "导入离线数据包", "支持加密 .PAK / .ZIP",
+            LauncherTheme.Mark.ZIP, LauncherTheme.CARDS[2], false);
+        importPakBtn.setOnClickListener(v -> pickOfflinePack());
+
+        exportSaveBtn = new LauncherTheme.Action(this, "导出存档备份", "打包为跨端 .ZIP",
+            LauncherTheme.Mark.EXPORT, LauncherTheme.CARDS[3], false);
+        exportSaveBtn.setOnClickListener(v -> pickSaveExport());
+
+        restoreSaveBtn = new LauncherTheme.Action(this, "从备份恢复存档", "支持空槽合并/覆盖",
+            LauncherTheme.Mark.RESTORE, LauncherTheme.CARDS[4], false);
+        restoreSaveBtn.setOnClickListener(v -> promptSaveRestore());
+
+        dataGrid = new StickerGrid(this, importDirBtn, importPakBtn);
+        saveGrid = new StickerGrid(this, exportSaveBtn, restoreSaveBtn);
+
+        /* 5. Launcher Settings: Dialogue Size, Frame-Rate Mode (with old-device tuning), Quick-Bar Toggle */
+        fontBtn = new LauncherTheme.Action(this, "字号 · 100% 标准", "手机推荐 115%~130%",
+            LauncherTheme.Mark.FONT, LauncherTheme.CARDS[3], false);
+        fontBtn.setOnClickListener(v -> chooseDialogueSize());
+
+        fpsBtn = new LauncherTheme.Action(this, "帧率 · 60帧流畅", "旧机型优化可切 30 帧",
+            LauncherTheme.Mark.FPS, LauncherTheme.CARDS[0], false);
+        fpsBtn.setOnClickListener(v -> chooseFrameRate());
+
+        optGrid = new StickerGrid(this, fontBtn, fpsBtn);
+
+        quickBarBtn = new LauncherTheme.Action(this, "右上角快捷栏 · 显示",
+            "展开含自动/快进/确认/右键/存读档/设置/回标题/退出",
+            LauncherTheme.Mark.QUICKBAR, LauncherTheme.CARDS[4], false);
+        quickBarBtn.setOnClickListener(v -> chooseQuickBarVisibility());
+
+        /* 6. Touch Gesture & Quick-Bar Guide Card */
+        guideCard = new LinearLayout(this);
+        guideCard.setOrientation(LinearLayout.VERTICAL);
+        guideCard.setBackground(new LauncherTheme.Paper(this, 0xfffaf0dc, 0xffd1af7e, LauncherTheme.dp(this, 14)));
+        int gp = LauncherTheme.dp(this, 11);
+        guideCard.setPadding(gp, LauncherTheme.dp(this, 8), gp, LauncherTheme.dp(this, 9));
+
+        TextView gt = new TextView(this);
+        gt.setText("默认触控手势与快捷栏说明");
+        gt.setTextColor(LauncherTheme.INK);
+        gt.setTypeface(LauncherTheme.font(true));
+        gt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        gt.setGravity(Gravity.CENTER);
+        guideCard.addView(gt);
+
+        String leftSwipe = resStr("gp_swipe_left_label", "存档界面");
+        String rightSwipe = resStr("gp_swipe_right_label", "读档界面");
+        TextView gb = new TextView(this);
+        gb.setText("• 单指点击：鼠标左键　• 双指点击：鼠标右键　• 上下拖动：鼠标中键滚动\n"
+            + "• 左划：" + leftSwipe + "　• 右划：" + rightSwipe + "（因游戏而异，可在配置调整）\n"
+            + "• 右上角「☰ 快捷栏」：自动 / 快进 / 确认 / 右键菜单 / 存档 / 读档 / 设置 / 返回标题 / 退出游戏");
+        gb.setTextColor(LauncherTheme.MUTED);
+        gb.setTypeface(LauncherTheme.font(false));
+        gb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
+        gb.setLineSpacing(LauncherTheme.dp(this, 2), 1.0f);
+        LinearLayout.LayoutParams gbLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        gbLp.topMargin = LauncherTheme.dp(this, 4);
+        guideCard.addView(gb, gbLp);
+
+        footView = new TextView(this);
+        footView.setText("存档独立隔离保存 · 支持跨端 ZIP 备份互通 · 旧机型自动启用低内存缓存分级与 ADPF 温控");
+        footView.setTextColor(LauncherTheme.MUTED);
+        footView.setTypeface(LauncherTheme.font(false));
+        footView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f);
+        footView.setGravity(Gravity.CENTER);
+
+        leftColumn = new LinearLayout(this);
+        leftColumn.setOrientation(LinearLayout.VERTICAL);
+        leftColumn.setGravity(Gravity.CENTER_HORIZONTAL);
+
+        rightColumn = new LinearLayout(this);
+        rightColumn.setOrientation(LinearLayout.VERTICAL);
+    }
+
+    private static LinearLayout.LayoutParams rowLp(Context c, int topDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = LauncherTheme.dp(c, topDp);
+        return lp;
+    }
+
+    private static void detach(View v) {
+        if (v != null && v.getParent() instanceof ViewGroup) {
+            ((ViewGroup) v.getParent()).removeView(v);
+        }
+    }
+
+    private void applyLauncherMode() {
+        Configuration cfg = getResources().getConfiguration();
+        boolean spread = cfg.screenWidthDp >= 640 && cfg.screenWidthDp > cfg.screenHeightDp;
+        int want = spread ? 1 : 0;
+        if (spreadModeState == want) return;
+        spreadModeState = want;
+
+        for (View v : new View[] {headerCard, statusPill, heroScene, playBtn, originalBtn, dataGrid, saveGrid,
+                optGrid, quickBarBtn, guideCard, footView, leftColumn, rightColumn}) {
+            detach(v);
+        }
+        rootCanvas.removeAllViews();
+
+        int heroHeightDp = spread ? 206 : Math.min(260, Math.max(176, Math.round(cfg.screenWidthDp * 9f / 16f)));
+        LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, LauncherTheme.dp(this, heroHeightDp));
+        heroLp.topMargin = LauncherTheme.dp(this, 8);
+
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pillLp.topMargin = LauncherTheme.dp(this, 8);
+        pillLp.gravity = Gravity.CENTER_HORIZONTAL;
+
+        if (spread) {
+            rootCanvas.setOrientation(LinearLayout.HORIZONTAL);
+            int maxTotal = LauncherTheme.dp(this, 940);
+            int gap = LauncherTheme.dp(this, 16);
+            LinearLayout.LayoutParams lpL = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.48f);
+            lpL.rightMargin = gap;
+            LinearLayout.LayoutParams lpR = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.52f);
+
+            leftColumn.addView(headerCard, rowLp(this, 0));
+            leftColumn.addView(statusPill, pillLp);
+            leftColumn.addView(heroScene, heroLp);
+            leftColumn.addView(footView, rowLp(this, 8));
+
+            rightColumn.addView(playBtn, rowLp(this, 0));
+            rightColumn.addView(originalBtn, rowLp(this, 8));
+            rightColumn.addView(dataGrid, rowLp(this, 8));
+            rightColumn.addView(saveGrid, rowLp(this, 8));
+            rightColumn.addView(optGrid, rowLp(this, 8));
+            rightColumn.addView(quickBarBtn, rowLp(this, 8));
+            rightColumn.addView(guideCard, rowLp(this, 8));
+
+            LinearLayout wrap = new LinearLayout(this);
+            wrap.setOrientation(LinearLayout.HORIZONTAL);
+            wrap.setGravity(Gravity.CENTER_VERTICAL);
+            wrap.addView(leftColumn, lpL);
+            wrap.addView(rightColumn, lpR);
+            FrameLayout.LayoutParams wlp = new FrameLayout.LayoutParams(
+                Math.min(maxTotal, LauncherTheme.dp(this, cfg.screenWidthDp - 28)),
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+            rootCanvas.addView(wrap, wlp);
+        } else {
+            rootCanvas.setOrientation(LinearLayout.VERTICAL);
+            int colW = Math.min(LauncherTheme.dp(this, 510),
+                LauncherTheme.dp(this, Math.max(280, cfg.screenWidthDp - 28)));
+            LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(
+                colW, ViewGroup.LayoutParams.WRAP_CONTENT);
+
+            leftColumn.addView(headerCard, rowLp(this, 0));
+            leftColumn.addView(statusPill, pillLp);
+            leftColumn.addView(heroScene, heroLp);
+            leftColumn.addView(playBtn, rowLp(this, 8));
+            leftColumn.addView(originalBtn, rowLp(this, 8));
+            leftColumn.addView(dataGrid, rowLp(this, 8));
+            leftColumn.addView(saveGrid, rowLp(this, 8));
+            leftColumn.addView(optGrid, rowLp(this, 8));
+            leftColumn.addView(quickBarBtn, rowLp(this, 8));
+            leftColumn.addView(guideCard, rowLp(this, 8));
+            leftColumn.addView(footView, rowLp(this, 8));
+            rootCanvas.addView(leftColumn, colLp);
+        }
+    }
+
+    @Override public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (profile != null) {
+            applyLauncherMode();
+            refreshState();
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (profile != null) {
+            if (!working) {
+                try (AppSession session = AppSession.acquire(this)) {
+                    Objects.requireNonNull(session);
+                    SaveBackup.recoverPendingTransaction(this, profile);
+                } catch (Exception ignored) {}
+            }
+            refreshState();
+        }
+    }
+
+    @Override protected void onStop() {
+        super.onStop();
+        if (heroScene != null) heroScene.releaseArt();
+    }
+
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_UI_HIDDEN && heroScene != null) {
+            heroScene.releaseArt();
+        }
+    }
+
+    @Override public void onLowMemory() {
+        super.onLowMemory();
+        if (heroScene != null) heroScene.releaseArt();
+    }
+
+    private String pendingRecoveryError;
+
+    private File currentActiveDir() {
+        try {
+            return new GameDataStore(this, profile, new AtomicBoolean(false), p -> {}).active();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private void refreshState() {
+        if (!working && !AppSession.isLocked(this)) {
+            AppSession probeSession = null;
+            try {
+                probeSession = AppSession.acquire(this);
+            } catch (IOException ignored) {}
+            if (probeSession != null) {
+                try {
+                    SaveBackup.recoverPendingTransaction(this, profile);
+                    pendingRecoveryError = null;
+                } catch (Exception recEx) {
+                    pendingRecoveryError = recEx.getMessage() != null ? recEx.getMessage() : "存档事务尚未完成恢复";
+                } finally {
+                    probeSession.close();
+                }
+            }
+        }
+        File active = currentActiveDir();
+        heroScene.reloadArt(active);
+        boolean ready = active != null;
+        boolean recoveryBlocked = pendingRecoveryError != null;
+        if (recoveryBlocked) {
+            statusPill.setText("⚠ 存档只读保护中：" + pendingRecoveryError);
+        } else if (profile.files.isEmpty()) {
+            statusPill.setText("◇ 待注入资源 SHA-256 清单 (" + profile.profileAsset + ")");
+        } else if (ready) {
+            statusPill.setText("✓ 游戏资源已校验 · 可直接启动");
+        } else {
+            double gib = (profile.requiredBytes() + 268435456.0) / 1073741824.0;
+            statusPill.setText(String.format("◇ 等待导入资源 · 需约 %.1f GiB 可用空间", gib));
+        }
+
+        boolean scaleSupported = isDialogueScaleSupported();
+        if (scaleSupported) {
+            int dlg = DialogueSize.read(this);
+            fontBtn.setLabel(
+                dlg == 130 ? "对话字号 · 130% 大号" : dlg == 115 ? "对话字号 · 115% 放大" : "对话字号 · 100% 标准",
+                "点击切换 100% / 115% / 130%");
+        } else {
+            fontBtn.setLabel("对话字号 · 原版固定", "当前引擎未接入动态字号缩放");
+        }
+
+        int fps = FrameRateMode.read(this);
+        boolean lowDevice = FrameRateMode.isLowEndOrOldDevice(this);
+        fpsBtn.setLabel(
+            fps == 30 ? "帧率 · 30帧省电降温" : "帧率 · 60帧流畅模式",
+            lowDevice ? "检测到低内存/旧机型 · 推荐 30 帧" : "旧机型可切 30 帧降温省电");
+
+        boolean showQb = QuickBarMode.read(this);
+        boolean idle = QuickBarMode.hideIdle(this);
+        quickBarBtn.setLabel(
+            idle ? "右上角快捷栏 · 空闲时隐藏" : showQb ? "右上角快捷栏 · 显示" : "右上角快捷栏 · 隐藏",
+            idle ? "闲置 5 秒完全隐藏，轻点右上角唤回" : showQb ? "局内右上角可展开 9 项快捷菜单" : "仅使用触控手势");
+
+        boolean avail = !working;
+        boolean canPlay = ready && avail && !recoveryBlocked;
+        playBtn.setEnabled(canPlay);
+        boolean originalReady = GameDataStore.originalReady(profile, active, false);
+        originalBtn.setLabel("启动原版游戏（日文）", profile.originalJaExe.isEmpty() ? "本作未配置日文入口"
+            : originalReady ? "共用已导入的数据 · " + profile.originalJaExe : "请导入含 " + profile.originalJaExe + " 的完整目录或数据包");
+        originalBtn.setEnabled(canPlay && originalReady);
+        importDirBtn.setEnabled(avail && !recoveryBlocked);
+        importPakBtn.setEnabled(avail && !recoveryBlocked);
+        exportSaveBtn.setEnabled(avail && !recoveryBlocked);
+        restoreSaveBtn.setEnabled(avail && !recoveryBlocked);
+        fontBtn.setEnabled(avail);
+        fontBtn.setAlpha(avail ? (scaleSupported ? 1f : 0.72f) : 0.48f);
+        fpsBtn.setEnabled(avail);
+        quickBarBtn.setEnabled(avail);
+    }
+
+    private void chooseDialogueSize() {
+        if (working) return;
+        if (!isDialogueScaleSupported()) {
+            new AlertDialog.Builder(this)
+                .setTitle("原版固定字号说明")
+                .setMessage("当前游戏引擎使用原版固定排版字号（未声明 dialogue_font_scale 动态缩放能力），因此不会伪装放大。进入游戏后可通过右上角快捷栏「设置」调整原版文字速度与界面选项。")
+                .setPositiveButton("知道了", null)
+                .show();
+            return;
+        }
+        int cur = DialogueSize.read(this);
+        String[] labels = {
+            (cur == 100 ? "✓ " : "") + "100% · 原版标准字号（默认）",
+            (cur == 115 ? "✓ " : "") + "115% · 适中放大（清晰舒适）",
+            (cur == 130 ? "✓ " : "") + "130% · 大号清晰（小屏手机推荐）"
+        };
+        new AlertDialog.Builder(this)
+            .setTitle("对话字号设置")
+            .setItems(labels, (d, which) -> {
+                DialogueSize.write(this, DialogueSize.CHOICES[which]);
+                refreshState();
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    private void chooseFrameRate() {
+        if (working) return;
+        int cur = FrameRateMode.read(this);
+        String[] labels = {
+            (cur == 60 ? "✓ " : "") + "60 帧 · 流畅模式（默认，演出丝滑）",
+            (cur == 30 ? "✓ " : "") + "30 帧 · 省电降温（旧机型/低配优化，自动配合 ADPF 与内存分级）"
+        };
+        new AlertDialog.Builder(this)
+            .setTitle("帧率与旧机型优化模式")
+            .setItems(labels, (d, which) -> {
+                FrameRateMode.write(this, FrameRateMode.CHOICES[which]);
+                refreshState();
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    private void chooseQuickBarVisibility() {
+        if (working) return;
+        boolean cur = QuickBarMode.read(this);
+        boolean idle = QuickBarMode.hideIdle(this);
+        String[] labels = {
+            (cur && !idle ? "✓ " : "") + "始终显示快捷栏按钮",
+            (idle ? "✓ " : "") + "空闲时隐藏（5 秒，点右上角唤回）",
+            (!cur ? "✓ " : "") + "始终隐藏（仅使用手势）"
+        };
+        new AlertDialog.Builder(this)
+            .setTitle("右上角快捷栏设置")
+            .setItems(labels, (d, which) -> {
+                QuickBarMode.write(this, which != 2, which == 1);
+                refreshState();
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    private void pickFolder() {
+        if (working) return;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivityForResult(intent, REQ_TREE);
+    }
+
+    private void pickOfflinePack() {
+        if (working) return;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        startActivityForResult(intent, REQ_PAK);
+    }
+
+    private void pickSaveExport() {
+        if (working) return;
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/zip");
+        intent.putExtra(Intent.EXTRA_TITLE, profile.id + "-saves.zip");
+        startActivityForResult(intent, REQ_SAVE_EXPORT);
+    }
+
+    private void promptSaveRestore() {
+        if (working) return;
+        String[] modes = {
+            "安全合并：仅恢复到空档位（不覆盖现有存档，推荐）",
+            "完整覆盖：用备份替换同名存档档位"
+        };
+        new AlertDialog.Builder(this)
+            .setTitle("从备份恢复存档")
+            .setItems(modes, (d, which) -> {
+                restoreOverwriteMode = (which == 1);
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                startActivityForResult(intent, REQ_SAVE_IMPORT);
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        if (requestCode == REQ_TREE) {
+            runImportTask(uri, false);
+        } else if (requestCode == REQ_PAK) {
+            runImportTask(uri, true);
+        } else if (requestCode == REQ_SAVE_EXPORT) {
+            runSaveTask(uri, true, false);
+        } else if (requestCode == REQ_SAVE_IMPORT) {
+            runSaveTask(uri, false, restoreOverwriteMode);
+        }
+    }
+
+    private void runImportTask(Uri uri, boolean isArchive) {
+        if (working) return;
+        working = true;
+        cancelFlag = new AtomicBoolean(false);
+        refreshState();
+
+        int layoutId = getResources().getIdentifier("import_progress", "layout", getPackageName());
+        View dialogView = layoutId != 0 ? getLayoutInflater().inflate(layoutId, null) : null;
+        ProgressBar bar = dialogView != null
+            ? dialogView.findViewById(getResources().getIdentifier("game_import_bar", "id", getPackageName()))
+            : null;
+        TextView detail = dialogView != null
+            ? dialogView.findViewById(getResources().getIdentifier("game_import_details", "id", getPackageName()))
+            : null;
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+            .setTitle(isArchive ? "正在导入离线数据包 (.PAK / .ZIP)" : "正在导入游戏文件夹")
+            .setCancelable(false)
+            .setNegativeButton("取消导入", (d, w) -> {
+                if (cancelFlag != null) cancelFlag.set(true);
+                if (activeTask != null) activeTask.cancel(true);
+            });
+        if (dialogView != null) builder.setView(dialogView);
+        progressDialog = builder.show();
+
+        activeTask = worker.submit(() -> {
+            String err = null;
+            try (AppSession session = AppSession.acquire(this)) {
+                Objects.requireNonNull(session);
+                GameDataStore store = new GameDataStore(this, profile, cancelFlag, snap -> runOnUiThread(() -> {
+                    if (bar != null) {
+                        bar.setIndeterminate(snap.total <= 0);
+                        bar.setProgress(snap.percent);
+                    }
+                    if (detail != null) {
+                        String fn = snap.file != null ? (" · " + snap.file) : "";
+                        detail.setText(snap.phase + fn + " (" + snap.percent + "%)");
+                    }
+                }));
+                if (isArchive) store.importArchive(uri);
+                else store.importTree(uri);
+            } catch (Exception ex) {
+                err = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
+            }
+            final String finalErr = err;
+            final boolean wasCancelled = cancelFlag.get();
+            runOnUiThread(() -> {
+                working = false;
+                if (progressDialog != null && progressDialog.isShowing()) progressDialog.dismiss();
+                refreshState();
+                if (finalErr != null && !wasCancelled) {
+                    new AlertDialog.Builder(this)
+                        .setTitle("导入未完成")
+                        .setMessage(finalErr)
+                        .setPositiveButton("知道了", null)
+                        .show();
+                }
+            });
+        });
+    }
+
+    private void runSaveTask(Uri uri, boolean isExport, boolean overwrite) {
+        if (working) return;
+        working = true;
+        refreshState();
+        activeTask = worker.submit(() -> {
+            String msg;
+            boolean ok = false;
+            try (AppSession session = AppSession.acquire(this)) {
+                Objects.requireNonNull(session);
+                if (isExport) {
+                    int n = SaveBackup.write(this, profile, uri);
+                    msg = "已成功导出 " + n + " 个存档文件到 ZIP 备份包。";
+                } else {
+                    msg = SaveBackup.restore(this, profile, uri, overwrite);
+                }
+                ok = true;
+            } catch (Exception ex) {
+                msg = ex.getMessage() != null ? ex.getMessage() : "存档操作失败";
+            }
+            final String finalMsg = msg;
+            final boolean finalOk = ok;
+            runOnUiThread(() -> {
+                working = false;
+                refreshState();
+                new AlertDialog.Builder(this)
+                    .setTitle(finalOk ? (isExport ? "存档备份已导出" : "存档恢复完成") : "操作未完成")
+                    .setMessage(finalMsg)
+                    .setPositiveButton("好", null)
+                    .show();
+            });
+        });
+    }
+
+    private void playOriginal() {
+        if (working) return;
+        File folder = currentActiveDir();
+        if (folder == null) { refreshState(); return; }
+        working = true;
+        refreshState();
+        statusPill.setText("正在校验原版日文程序…");
+        activeTask = worker.submit(() -> {
+            boolean verified = GameDataStore.originalReady(profile, folder, true);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                working = false;
+                refreshState();
+                if (!hasWindowFocus()) return;
+                if (verified) launchGame(folder);
+                else statusPill.setText("日文程序校验失败，请重新导入完整游戏数据");
+            });
+        });
+    }
+
+    private void launchGame(File verifiedOriginalDir) {
+        if (working) return;
+        if (AppSession.isLocked(this)) {
+            new AlertDialog.Builder(this)
+                .setTitle("请稍候")
+                .setMessage("当前已有游戏会话、退出收尾、资源导入或存档恢复正在运行，请等待结束后再启动。")
+                .setPositiveButton("好", null)
+                .show();
+            return;
+        }
+        AppSession precheck;
+        try {
+            precheck = AppSession.acquire(this);
+        } catch (IOException lockEx) {
+            refreshState();
+            new AlertDialog.Builder(this)
+                .setTitle("请稍候")
+                .setMessage(lockEx.getMessage() != null ? lockEx.getMessage() : "当前已有操作正在进行，请稍后重试。")
+                .setPositiveButton("好", null)
+                .show();
+            return;
+        }
+        try {
+            SaveBackup.recoverPendingTransaction(this, profile);
+            pendingRecoveryError = null;
+        } catch (Exception recEx) {
+            pendingRecoveryError = recEx.getMessage() != null ? recEx.getMessage() : "存档事务尚未完成恢复";
+            refreshState();
+            new AlertDialog.Builder(this)
+                .setTitle("存档只读保护中")
+                .setMessage(pendingRecoveryError)
+                .setPositiveButton("好", null)
+                .show();
+            return;
+        } finally {
+            precheck.close();
+        }
+        File active = currentActiveDir();
+        if (active == null) return;
+        if (verifiedOriginalDir != null && !verifiedOriginalDir.equals(active)) {
+            statusPill.setText("游戏数据已切换，请重新启动原版游戏");
+            return;
+        }
+        if (heroScene != null) heroScene.releaseArt();
+        Intent intent = new Intent(this, GameActivity.class);
+        intent.putExtra("game_dir", active.getAbsolutePath());
+        intent.putExtra("user_dir", SaveBackup.userRoot(this, profile).getAbsolutePath());
+        intent.putExtra("entry_exe", verifiedOriginalDir != null ? profile.originalJaExe : profile.entryExe);
+        intent.putExtra(DialogueSize.EXTRA, isDialogueScaleSupported() ? DialogueSize.read(this) : 100);
+        intent.putExtra(FrameRateMode.EXTRA, FrameRateMode.read(this));
+        intent.putExtra(QuickBarMode.EXTRA, QuickBarMode.read(this));
+        intent.putExtra(QuickBarMode.IDLE_EXTRA, QuickBarMode.hideIdle(this));
+        startActivity(intent);
+    }
+
+    @Override protected void onDestroy() {
+        if (activeTask != null) activeTask.cancel(true);
+        worker.shutdownNow();
+        super.onDestroy();
+    }
+}

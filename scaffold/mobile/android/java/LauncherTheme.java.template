@@ -1,0 +1,614 @@
+package __ANDROID_PACKAGE__;
+
+import android.content.Context;
+import android.content.res.AssetManager;
+import android.content.res.ColorStateList;
+import android.content.res.Resources;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.BitmapShader;
+import android.graphics.Canvas;
+import android.graphics.ColorFilter;
+import android.graphics.ComposeShader;
+import android.graphics.DashPathEffect;
+import android.graphics.LinearGradient;
+import android.graphics.Outline;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffColorFilter;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.ShapeDrawable;
+import android.graphics.drawable.shapes.RoundRectShape;
+import android.text.TextUtils;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.InputStream;
+import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Arrays;
+
+/**
+ * Cute pastel scrapbook / craft-paper / sticker launcher theme,
+ * featuring a crisp full-resolution HD game main visual postcard/hero frame.
+ */
+final class LauncherTheme {
+    static final int PAGE = 0xfffbf3df;
+    static final int INK = 0xff4a3328;
+    static final int MUTED = 0xff6e5548;
+
+    static final int[][] CARDS = {
+        {0xffe3f4ea, 0xff4f8769}, /* 0: mint   (Status / FPS) */
+        {0xffffedbb, 0xffb67a22}, /* 1: lemon  (Import Folder) */
+        {0xffe2f1fa, 0xff416e8f}, /* 2: sky    (Import Encrypted PAK / ZIP) */
+        {0xfffce4d1, 0xffa8552f}, /* 3: peach  (Export Save / Dialogue Size) */
+        {0xfff2e2f4, 0xff794982}, /* 4: lilac  (Restore Save / Quick-Bar Toggle) */
+        {0xffffcfd8, 0xffc6536a}, /* 5: rose   (Primary Play Button) */
+    };
+
+    private static BitmapShader grain;
+
+    private LauncherTheme() {}
+
+    static int dp(Context c, float v) {
+        return Math.round(TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP, v, c.getResources().getDisplayMetrics()));
+    }
+
+    static Typeface font(boolean bold) {
+        return Typeface.create("sans-serif-rounded", bold ? Typeface.BOLD : Typeface.NORMAL);
+    }
+
+    private static synchronized BitmapShader grain() {
+        if (grain != null) return grain;
+        int n = 128, s = 0x51a7e19d;
+        int[] px = new int[n * n];
+        for (int i = 0; i < px.length; i++) {
+            s ^= s << 13;
+            s ^= s >>> 17;
+            s ^= s << 5;
+            int v = s & 255;
+            px[i] = v < 22 ? 0x0bffffff : v > 234 ? 0x0975532c : 0;
+        }
+        Bitmap b = Bitmap.createBitmap(px, n, n, Bitmap.Config.ARGB_8888);
+        return grain = new BitmapShader(b, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
+    }
+
+    private static Paint fill(int color) {
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setColor(color);
+        return p;
+    }
+
+    private static Paint stroke(int color, float width, float dash, float gap) {
+        Paint p = fill(color);
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(width);
+        p.setStrokeCap(Paint.Cap.ROUND);
+        if (dash > 0) p.setPathEffect(new DashPathEffect(new float[] {dash, gap}, 0));
+        return p;
+    }
+
+    static void tape(Canvas c, float cx, float cy, float w, float h, float deg, int color, boolean dots) {
+        c.save();
+        c.translate(cx, cy);
+        c.rotate(deg);
+        RectF r = new RectF(-w / 2f, -h / 2f, w / 2f, h / 2f);
+        c.drawRoundRect(new RectF(r.left + 2f, r.top + 3f, r.right + 2f, r.bottom + 3f), 5f, 5f, fill(0x1e6b4f34));
+        c.drawRoundRect(r, 5f, 5f, fill(color));
+        c.clipRect(r);
+        Paint mark = fill(0x70ffffff);
+        if (dots) {
+            for (int row = -1; row <= 1; row += 2)
+                for (int i = -3; i <= 3; i++)
+                    c.drawCircle((i + (row > 0 ? .5f : 0f)) * w / 7f, row * h * .24f, h * .09f, mark);
+        } else {
+            mark.setStrokeWidth(Math.max(2f, h * .1f));
+            for (int i = -5; i <= 5; i++) c.drawLine(i * w / 5f - h, h, i * w / 5f + h, -h, mark);
+        }
+        c.restore();
+    }
+
+    static void star(Canvas c, float cx, float cy, float r, int color) {
+        Path p = new Path();
+        for (int i = 0; i < 8; i++) {
+            double a = i * Math.PI / 4.0 - Math.PI / 2.0;
+            float l = (i % 2 == 0 ? 1f : .42f) * r;
+            float x = cx + (float) Math.cos(a) * l, y = cy + (float) Math.sin(a) * l;
+            if (i == 0) p.moveTo(x, y); else p.lineTo(x, y);
+        }
+        p.close();
+        c.drawPath(p, fill(color));
+    }
+
+    static void flower(Canvas c, float cx, float cy, float r, int petal, int core) {
+        Paint p = fill(petal);
+        for (int i = 0; i < 5; i++) {
+            double a = i * Math.PI * 2.0 / 5.0 - Math.PI / 2.0;
+            c.drawCircle(cx + (float) Math.cos(a) * r * .62f, cy + (float) Math.sin(a) * r * .62f, r * .46f, p);
+        }
+        c.drawCircle(cx, cy, r * .33f, fill(core));
+    }
+
+    static Drawable sticker(Context c, int color, int seamColor, float radiusDp) {
+        float r = dp(c, radiusDp);
+        float[] radii = new float[8];
+        Arrays.fill(radii, r);
+        return new RippleDrawable(ColorStateList.valueOf(0x204a3328),
+            new Paper(c, color, seamColor, r), new ShapeDrawable(new RoundRectShape(radii, null, null)));
+    }
+
+    /** Craft-paper card drawable with HyperOS-safe getOutline() (PIT-037). */
+    static final class Paper extends Drawable {
+        private final int color;
+        private final float radius, inset;
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint edge, seam;
+
+        Paper(Context c, int color, int seamColor, float radius) {
+            this.color = color;
+            this.radius = radius;
+            this.inset = seamColor == 0 ? 0 : dp(c, 5);
+            fill.setShader(grain());
+            edge = seamColor == 0 ? null : stroke(0xffffffff, dp(c, 1.6f), 0, 0);
+            seam = seamColor == 0 ? null : stroke(seamColor, dp(c, 1.1f), dp(c, 5), dp(c, 3.5f));
+            if (seam != null) seam.setAlpha(155);
+        }
+
+        @Override public void draw(Canvas c) {
+            Rect b = getBounds();
+            if (b.isEmpty()) return;
+            RectF r = new RectF(b);
+            if (radius <= 0) {
+                c.drawColor(color);
+                c.drawRect(r, fill);
+                return;
+            }
+            Paint base = fill(color);
+            c.drawRoundRect(r, radius, radius, base);
+            c.drawRoundRect(r, radius, radius, fill);
+            if (edge != null) {
+                float e = edge.getStrokeWidth() / 2f;
+                c.drawRoundRect(new RectF(r.left + e, r.top + e, r.right - e, r.bottom - e), radius, radius, edge);
+            }
+            if (seam != null && r.width() > inset * 3 && r.height() > inset * 3) {
+                RectF s = new RectF(r.left + inset, r.top + inset, r.right - inset, r.bottom - inset);
+                c.drawRoundRect(s, Math.max(4f, radius - inset), Math.max(4f, radius - inset), seam);
+            }
+        }
+
+        @Override public void getOutline(Outline o) {
+            Rect b = getBounds();
+            if (radius > 0 && !b.isEmpty()) {
+                o.setRoundRect(b, radius);
+                o.setAlpha(0.28f);
+            } else {
+                o.setAlpha(0f);
+            }
+        }
+
+        @Override public void setAlpha(int a) {}
+        @Override public void setColorFilter(ColorFilter f) {}
+        @Override public int getOpacity() { return PixelFormat.OPAQUE; }
+    }
+
+    static final class Mark extends Drawable {
+        static final int PLAY = 0, FOLDER = 1, ZIP = 2, EXPORT = 3, RESTORE = 4, FONT = 5, FPS = 6, QUICKBAR = 7;
+        private final int kind;
+        private final Paint line, fill;
+
+        Mark(Context c, int kind, int color, float dpWidth) {
+            this.kind = kind;
+            line = stroke(color, dp(c, dpWidth), 0, 0);
+            line.setStrokeJoin(Paint.Join.ROUND);
+            fill = fill(color);
+        }
+
+        @Override public void draw(Canvas c) {
+            Rect b = getBounds();
+            float s = Math.min(b.width(), b.height()), ox = b.left + (b.width() - s) / 2f, oy = b.top + (b.height() - s) / 2f;
+            Path p = new Path();
+            if (kind == PLAY) {
+                p.moveTo(ox + s * .30f, oy + s * .21f);
+                p.lineTo(ox + s * .78f, oy + s * .50f);
+                p.lineTo(ox + s * .30f, oy + s * .79f);
+                p.close();
+                c.drawPath(p, fill);
+            } else if (kind == FOLDER) {
+                p.moveTo(ox + s * .14f, oy + s * .31f);
+                p.lineTo(ox + s * .39f, oy + s * .31f);
+                p.lineTo(ox + s * .47f, oy + s * .40f);
+                p.lineTo(ox + s * .86f, oy + s * .40f);
+                p.lineTo(ox + s * .86f, oy + s * .77f);
+                p.lineTo(ox + s * .14f, oy + s * .77f);
+                p.close();
+                c.drawPath(p, line);
+            } else if (kind == ZIP) {
+                c.drawRoundRect(new RectF(ox + s * .21f, oy + s * .16f, ox + s * .79f, oy + s * .84f), s * .10f, s * .10f, line);
+                for (int i = 0; i < 4; i++) {
+                    float y = oy + s * (.29f + i * .12f);
+                    c.drawLine(ox + s * .44f, y, ox + s * .56f, y, line);
+                }
+            } else if (kind == EXPORT) {
+                c.drawLine(ox + s * .50f, oy + s * .66f, ox + s * .50f, oy + s * .20f, line);
+                c.drawLine(ox + s * .33f, oy + s * .37f, ox + s * .50f, oy + s * .20f, line);
+                c.drawLine(ox + s * .67f, oy + s * .37f, ox + s * .50f, oy + s * .20f, line);
+                c.drawArc(new RectF(ox + s * .20f, oy + s * .48f, ox + s * .80f, oy + s * .82f), 10, 160, false, line);
+            } else if (kind == RESTORE) {
+                c.drawArc(new RectF(ox + s * .22f, oy + s * .24f, ox + s * .80f, oy + s * .80f), -45, 255, false, line);
+                c.drawLine(ox + s * .22f, oy + s * .24f, ox + s * .22f, oy + s * .47f, line);
+                c.drawLine(ox + s * .22f, oy + s * .47f, ox + s * .45f, oy + s * .47f, line);
+            } else if (kind == FONT) {
+                c.drawLine(ox + s * .22f, oy + s * .26f, ox + s * .78f, oy + s * .26f, line);
+                c.drawLine(ox + s * .50f, oy + s * .26f, ox + s * .50f, oy + s * .80f, line);
+            } else if (kind == FPS) {
+                c.drawArc(new RectF(ox + s * .16f, oy + s * .22f, ox + s * .84f, oy + s * .86f), 180, 180, false, line);
+                c.drawLine(ox + s * .50f, oy + s * .58f, ox + s * .70f, oy + s * .36f, line);
+            } else {
+                for (int i = 0; i < 3; i++) {
+                    float y = oy + s * (.30f + i * .20f);
+                    c.drawLine(ox + s * .22f, y, ox + s * .78f, y, line);
+                }
+            }
+        }
+
+        @Override public void setAlpha(int a) { line.setAlpha(a); fill.setAlpha(a); }
+        @Override public void setColorFilter(ColorFilter f) {}
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    }
+
+    static final class Action extends LinearLayout {
+        final TextView titleView;
+        final TextView subtitleView;
+
+        Action(Context c, String text, String sub, int iconKind, int[] palette, boolean primary) {
+            super(c);
+            setOrientation(HORIZONTAL);
+            setGravity(Gravity.CENTER_VERTICAL | (primary ? Gravity.CENTER_HORIZONTAL : Gravity.START));
+            setClickable(true);
+            setFocusable(true);
+            setBackground(sticker(c, palette[0], palette[1], primary ? 26 : 16));
+            setElevation(dp(c, primary ? 3.5f : 2f));
+            int px = dp(c, primary ? 18 : 11), py = dp(c, primary ? 11 : 8);
+            setPadding(px, py, px, py);
+            setMinimumHeight(dp(c, primary ? 58 : 48));
+
+            ImageView icon = new ImageView(c);
+            icon.setImageDrawable(new Mark(c, iconKind, primary ? 0xff7a2239 : palette[1], primary ? 2.4f : 2.0f));
+            int isz = dp(c, primary ? 23 : 19);
+            LayoutParams ip = new LayoutParams(isz, isz);
+            ip.rightMargin = dp(c, primary ? 10 : 7);
+            addView(icon, ip);
+
+            LinearLayout box = new LinearLayout(c);
+            box.setOrientation(VERTICAL);
+            titleView = new TextView(c);
+            titleView.setText(text);
+            titleView.setTextColor(primary ? 0xff6e1d32 : INK);
+            titleView.setTypeface(font(true));
+            titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, primary ? 20 : 13.5f);
+            titleView.setMaxLines(2);
+            titleView.setEllipsize(TextUtils.TruncateAt.END);
+            box.addView(titleView);
+
+            subtitleView = new TextView(c);
+            subtitleView.setTextColor(MUTED);
+            subtitleView.setTypeface(font(false));
+            subtitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            subtitleView.setMaxLines(1);
+            subtitleView.setEllipsize(TextUtils.TruncateAt.END);
+            if (sub != null && !sub.isEmpty()) {
+                subtitleView.setText(sub);
+                subtitleView.setVisibility(VISIBLE);
+            } else {
+                subtitleView.setVisibility(GONE);
+            }
+            box.addView(subtitleView);
+
+            addView(box, new LayoutParams(primary ? LayoutParams.WRAP_CONTENT : 0, LayoutParams.WRAP_CONTENT, primary ? 0f : 1f));
+        }
+
+        void setLabel(String text, String sub) {
+            titleView.setText(text);
+            if (sub != null && !sub.isEmpty()) {
+                subtitleView.setText(sub);
+                subtitleView.setVisibility(VISIBLE);
+            } else {
+                subtitleView.setVisibility(GONE);
+            }
+        }
+
+        @Override public void setEnabled(boolean enabled) {
+            super.setEnabled(enabled);
+            setAlpha(enabled ? 1f : .48f);
+        }
+    }
+
+    static final class HeaderDecor extends View {
+        HeaderDecor(Context c) { super(c); setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO); }
+        @Override protected void onDraw(Canvas c) {
+            float w = getWidth(), h = getHeight(), u = dp(getContext(), 1);
+            tape(c, 36 * u, 11 * u, 54 * u, 13 * u, -20f, 0xd8ffb6c4, false);
+            tape(c, w - 34 * u, h - 10 * u, 50 * u, 12 * u, -17f, 0xd8a8ddf7, true);
+            star(c, w - 18 * u, 16 * u, 6.5f * u, 0xffe8a634);
+            star(c, 16 * u, h - 13 * u, 5.2f * u, 0xffd9718b);
+        }
+    }
+
+    /**
+     * High-Definition Game Main Visual View (`HeroScene`):
+     *   - Decodes 16:9 / 4:3 key visuals asynchronously on a background daemon thread with
+     *     `inScaled = false` (no DPI blur) AND a bounded pixel budget (`1280x720` on low-RAM /
+     *     older devices, `1920x1080` on normal devices) so 4K source visuals never stall cold
+     *     startup or blow heap budgets.
+     *   - Supports `releaseArt()` eviction on `onTrimMemory` / backgrounding, reloading on resume.
+     *   - Frames the visual in a cute craft-paper Polaroid postcard mat with stitched dashed seams,
+     *     corner washi tapes, sakura flowers, and twinkling stars, with a procedural fallback.
+     */
+    static final class HeroScene extends View {
+        private static final ExecutorService DECODE_POOL = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "gp-hero-decode");
+            t.setDaemon(true);
+            return t;
+        });
+
+        private Bitmap heroArt;
+        private Bitmap spriteCutout;
+        private String loadedSourceKey;
+        private final AtomicInteger loadGen = new AtomicInteger(0);
+        private final String fallbackTitle;
+        private final Paint bmpPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final Paint stickerWhite = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+
+        HeroScene(Context c, String displayTitle) {
+            super(c);
+            this.fallbackTitle = displayTitle;
+            stickerWhite.setColorFilter(new PorterDuffColorFilter(0xffffffff, PorterDuff.Mode.SRC_IN));
+            reloadArt(null);
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        }
+
+        private static int computeSampleSize(int srcW, int srcH, int maxW, int maxH) {
+            int sample = 1;
+            if (srcW <= 0 || srcH <= 0) return 1;
+            long maxPixels = (long) maxW * (long) maxH;
+            while ((srcW / sample) > maxW * 2 || (srcH / sample) > maxH * 2
+                    || ((long) (srcW / sample) * (long) (srcH / sample)) > maxPixels * 2L) {
+                sample *= 2;
+            }
+            while (((long) (srcW / sample) * (long) (srcH / sample)) > maxPixels && sample < 16) {
+                sample *= 2;
+            }
+            return Math.max(1, sample);
+        }
+
+        private static byte[] readBoundedAsset(InputStream in, int maxBytes) throws Exception {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(maxBytes, 262144));
+            byte[] buf = new byte[16384];
+            int total = 0, n;
+            while ((n = in.read(buf)) != -1) {
+                total += n;
+                if (total > maxBytes) return null;
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        }
+
+        private static Bitmap decodeBoundedBytes(byte[] raw, int maxW, int maxH) {
+            if (raw == null || raw.length == 0) return null;
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(raw, 0, raw.length, bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inScaled = false;
+            opts.inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, maxW, maxH);
+            opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            return BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
+        }
+
+        private static Bitmap decodeBoundedFile(File f, int maxW, int maxH) {
+            if (f == null || !f.isFile() || f.length() > 32L * 1024L * 1024L) return null;
+            String path = f.getAbsolutePath();
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(path, bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inScaled = false;
+            opts.inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, maxW, maxH);
+            opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            return BitmapFactory.decodeFile(path, opts);
+        }
+
+        private static Bitmap decodeBoundedRes(Resources res, int id, int maxW, int maxH) {
+            if (id == 0) return null;
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeResource(res, id, bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inScaled = false;
+            opts.inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, maxW, maxH);
+            opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            return BitmapFactory.decodeResource(res, id, opts);
+        }
+
+        void releaseArt() {
+            loadGen.incrementAndGet();
+            loadedSourceKey = null;
+            heroArt = null;
+            spriteCutout = null;
+            invalidate();
+        }
+
+        void reloadArt(File activeGameDir) {
+            final Context appCtx = getContext().getApplicationContext();
+            final String dirKey = (activeGameDir != null && activeGameDir.isDirectory())
+                ? activeGameDir.getAbsolutePath() : "<bundle>";
+            if (heroArt != null && Objects.equals(dirKey, loadedSourceKey)) {
+                return;
+            }
+            final boolean lowDevice = FrameRateMode.isLowEndOrOldDevice(appCtx);
+            final int maxW = lowDevice ? 1280 : 1920;
+            final int maxH = lowDevice ? 720 : 1080;
+            final int gen = loadGen.incrementAndGet();
+            final File dirSnap = (activeGameDir != null && activeGameDir.isDirectory()) ? activeGameDir : null;
+
+            DECODE_POOL.execute(() -> {
+                if (loadGen.get() != gen) return;
+                Bitmap decodedHero = null;
+                Bitmap decodedSprite = null;
+                AssetManager am = appCtx.getAssets();
+                for (String assetName : new String[] {"launcher_hero.webp", "launcher_hero.png", "launcher_hero.jpg"}) {
+                    try (InputStream in = am.open(assetName)) {
+                        byte[] bytes = readBoundedAsset(in, 24 * 1024 * 1024);
+                        decodedHero = decodeBoundedBytes(bytes, maxW, maxH);
+                        if (decodedHero != null) break;
+                    } catch (Exception ignored) {}
+                }
+                Resources res = appCtx.getResources();
+                String pkg = appCtx.getPackageName();
+                if (decodedHero == null) {
+                    int hid = res.getIdentifier("gp_launcher_hero", "drawable", pkg);
+                    if (hid == 0) hid = res.getIdentifier("ap_launcher_hero", "drawable", pkg);
+                    decodedHero = decodeBoundedRes(res, hid, maxW, maxH);
+                }
+                if (decodedHero == null && dirSnap != null) {
+                    for (String fn : new String[] {"launcher_hero.webp", "launcher_hero.png", "launcher_hero.jpg"}) {
+                        File f = new File(dirSnap, fn);
+                        if (f.isFile()) {
+                            decodedHero = decodeBoundedFile(f, maxW, maxH);
+                            if (decodedHero != null) break;
+                        }
+                    }
+                }
+                int sid = res.getIdentifier("gp_launcher_sprite", "drawable", pkg);
+                if (sid == 0) sid = res.getIdentifier("ap_launcher_sprite", "drawable", pkg);
+                if (sid != 0) {
+                    decodedSprite = decodeBoundedRes(res, sid, maxW / 2, maxH);
+                }
+
+                final Bitmap finalHero = decodedHero;
+                final Bitmap finalSprite = decodedSprite;
+                post(() -> {
+                    if (loadGen.get() != gen) return;
+                    heroArt = finalHero;
+                    spriteCutout = finalSprite;
+                    loadedSourceKey = dirKey;
+                    invalidate();
+                });
+            });
+        }
+
+        float preferredAspect() {
+            if (heroArt != null && heroArt.getWidth() > 0 && heroArt.getHeight() > 0) {
+                float a = (float) heroArt.getWidth() / (float) heroArt.getHeight();
+                return Math.max(1.25f, Math.min(2.15f, a));
+            }
+            return 16f / 9f;
+        }
+
+        @Override protected void onDraw(Canvas c) {
+            float w = getWidth(), h = getHeight(), u = dp(getContext(), 1);
+            if (w <= 8 || h <= 8) return;
+
+            float pad = 6 * u, matPad = 6.5f * u;
+            float availW = Math.max(1f, w - 2f * pad), availH = Math.max(1f, h - 2f * pad);
+            float aspect = preferredAspect();
+            float innerMaxW = Math.max(1f, availW - 2f * matPad), innerMaxH = Math.max(1f, availH - 2f * matPad);
+            float iw = innerMaxW, ih = iw / aspect;
+            if (ih > innerMaxH) { ih = innerMaxH; iw = ih * aspect; }
+            float mw = iw + 2f * matPad, mh = ih + 2f * matPad;
+            float mx = (w - mw) * 0.5f, my = (h - mh) * 0.5f;
+
+            RectF mat = new RectF(mx, my, mx + mw, my + mh);
+            float outerR = 17 * u, innerR = 12 * u;
+
+            /* Soft warm drop shadow + cream Polaroid sticker mat */
+            c.drawRoundRect(new RectF(mat.left + 1.5f * u, mat.top + 3.5f * u, mat.right + 1.5f * u, mat.bottom + 3.5f * u),
+                outerR, outerR, fill(0x224a3328));
+            Paint matFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+            matFill.setShader(new LinearGradient(0, mat.top, 0, mat.bottom, 0xfffffdf8, 0xfff6ead4, Shader.TileMode.CLAMP));
+            c.drawRoundRect(mat, outerR, outerR, matFill);
+            c.drawRoundRect(mat, outerR, outerR, stroke(0xffffffff, 1.8f * u, 0, 0));
+            RectF stitchRect = new RectF(mat.left + 3.2f * u, mat.top + 3.2f * u, mat.right - 3.2f * u, mat.bottom - 3.2f * u);
+            c.drawRoundRect(stitchRect, Math.max(3f, outerR - 3f * u), Math.max(3f, outerR - 3f * u),
+                stroke(0xa6ceab79, 1.0f * u, 4f * u, 2.8f * u));
+
+            /* Inner HD key-visual canvas */
+            RectF imgRect = new RectF(mx + matPad, my + matPad, mx + matPad + iw, my + matPad + ih);
+            Path clip = new Path();
+            clip.addRoundRect(imgRect, innerR, innerR, Path.Direction.CW);
+            c.save();
+            c.clipPath(clip);
+            if (heroArt != null && heroArt.getWidth() > 0 && heroArt.getHeight() > 0) {
+                /* Center-crop / cover fit at full native pixel resolution */
+                float bw = heroArt.getWidth(), bh = heroArt.getHeight();
+                float scale = Math.max(imgRect.width() / bw, imgRect.height() / bh);
+                float dw = bw * scale, dh = bh * scale;
+                float dx = imgRect.centerX() - dw * 0.5f, dy = imgRect.centerY() - dh * 0.5f;
+                c.drawBitmap(heroArt, null, new RectF(dx, dy, dx + dw, dy + dh), bmpPaint);
+            } else {
+                Paint sky = new Paint(Paint.ANTI_ALIAS_FLAG);
+                sky.setShader(new LinearGradient(0, imgRect.top, imgRect.right, imgRect.bottom,
+                    new int[] {0xffffe5ec, 0xfffff4d9, 0xffdff2fb}, null, Shader.TileMode.CLAMP));
+                c.drawRect(imgRect, sky);
+                flower(c, imgRect.left + iw * .18f, imgRect.top + ih * .28f, 13 * u, 0xffffb8c9, 0xfff4bc42);
+                flower(c, imgRect.right - iw * .16f, imgRect.bottom - ih * .24f, 15 * u, 0xffbde3fa, 0xfff4bc42);
+                star(c, imgRect.right - iw * .22f, imgRect.top + ih * .24f, 7.5f * u, 0xfff3ba3f);
+                star(c, imgRect.left + iw * .24f, imgRect.bottom - ih * .22f, 6.5f * u, 0xffe07b96);
+                if (spriteCutout == null) {
+                    Paint tp = fill(INK);
+                    tp.setTypeface(font(true));
+                    tp.setTextAlign(Paint.Align.CENTER);
+                    tp.setTextSize(15.5f * u);
+                    c.drawText(fallbackTitle != null ? fallbackTitle : "Galgame HD", imgRect.centerX(), imgRect.centerY(), tp);
+                    tp.setTextSize(10.5f * u);
+                    tp.setColor(MUTED);
+                    c.drawText("HD 主视图就绪位 · 运行 prepare_launcher_assets.py 注入原画", imgRect.centerX(), imgRect.centerY() + 18 * u, tp);
+                }
+            }
+            if (spriteCutout != null && spriteCutout.getWidth() > 0 && spriteCutout.getHeight() > 0) {
+                float sh = ih * 0.94f;
+                float sw = sh * spriteCutout.getWidth() / (float) spriteCutout.getHeight();
+                RectF dst = new RectF(imgRect.centerX() - sw * .5f, imgRect.bottom - sh, imgRect.centerX() + sw * .5f, imgRect.bottom);
+                float ring = 3.2f * u;
+                for (int i = 0; i < 12; i++) {
+                    double a = i * Math.PI / 6.0;
+                    RectF o = new RectF(dst);
+                    o.offset((float) Math.cos(a) * ring, (float) Math.sin(a) * ring);
+                    c.drawBitmap(spriteCutout, null, o, stickerWhite);
+                }
+                c.drawBitmap(spriteCutout, null, dst, bmpPaint);
+            }
+            c.restore();
+
+            c.drawRoundRect(imgRect, innerR, innerR, stroke(0x66ffffff, 1.1f * u, 0, 0));
+
+            /* Cute scrapbook corner tapes, sakura flowers, and stars */
+            tape(c, mat.left + 26 * u, mat.top + 5 * u, 50 * u, 13 * u, -22f, 0xd8ffadc0, false);
+            tape(c, mat.right - 26 * u, mat.bottom - 5 * u, 48 * u, 13 * u, -18f, 0xd8ffe18d, true);
+            flower(c, mat.right - 12 * u, mat.top + 10 * u, 7.5f * u, 0xffffc2d1, 0xfff4bc42);
+            star(c, mat.left + 12 * u, mat.bottom - 10 * u, 5.5f * u, 0xff70b894);
+        }
+    }
+}

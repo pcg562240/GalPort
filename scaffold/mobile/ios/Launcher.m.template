@@ -1,0 +1,1422 @@
+#import <UIKit/UIKit.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <TargetConditionals.h>
+#import <objc/runtime.h>
+#import "GameData.h"
+#import "Archive.h"
+#import <SDL2/SDL.h>
+#import <SDL2/SDL_main.h>
+#import <SDL2/SDL_syswm.h>
+#include <stdatomic.h>
+#include <unistd.h>
+#include "win32hle.h"
+#if defined(__has_include)
+#if __has_include("generated_ux_config.h")
+#include "generated_ux_config.h"
+#endif
+#endif
+
+extern int ap_game_main(int argc, char **argv);
+extern void ap_set_dialogue_size(const char *percent) __attribute__((weak));
+extern void ap_request_urgent_save_flush(void) __attribute__((weak));
+extern void SDL_iPhoneSetEventPump(SDL_bool enabled);
+
+static void ios_apply_generated_ux_defaults(void) {
+#ifdef GP_GENERATED_UX_CONFIG_H
+    gp_apply_generated_ux_config();
+#endif
+}
+
+static BOOL ios_is_dialogue_scale_supported(void) {
+    ios_apply_generated_ux_defaults();
+    return (ap_set_dialogue_size != NULL) || (hle_is_dialogue_scale_supported() != 0);
+}
+
+static void ios_flush_urgent_saves(void) {
+    if (ap_request_urgent_save_flush) ap_request_urgent_save_flush();
+    else if (hle_lifecycle_save_hook) hle_lifecycle_save_hook(1);
+}
+
+static UIWindow *launcherWindow;
+static atomic_bool cancelImport;
+static BOOL g_iosShowQuickBar = YES;
+static BOOL g_iosIdleHide = NO;
+
+static UIColor *paperColor(unsigned rgb) {
+    return [UIColor colorWithRed:((rgb >> 16) & 255) / 255.0
+                           green:((rgb >> 8) & 255) / 255.0
+                            blue:(rgb & 255) / 255.0
+                           alpha:1.0];
+}
+static UIColor *inkColor(void) { return paperColor(0x4a3328); }
+static UIColor *mutedColor(void) { return paperColor(0x6d5344); }
+
+static UIFont *roundedFont(CGFloat size, UIFontTextStyle style, UIFontWeight weight) {
+    UIFont *font = [UIFont systemFontOfSize:size weight:weight];
+    UIFontDescriptor *round = [font.fontDescriptor fontDescriptorWithDesign:UIFontDescriptorSystemDesignRounded];
+    return [[UIFontMetrics metricsForTextStyle:style] scaledFontForFont:round ? [UIFont fontWithDescriptor:round size:size] : font];
+}
+
+/* ---- Visibility-Controlled Top-Right Collapsible 9-Action 3x3 Quick-Bar ---- */
+@interface GPTouchOverlayView : UIView
+- (void)resetQuickState;
+- (void)syncFromRuntime;
+@end
+
+@implementation GPTouchOverlayView {
+    UIStackView *_bar;
+    UIButton *_wakeTarget;
+    NSTimer *_idleTimer;
+    UIView *_panelCard;
+    UIButton *_toggleBtn;
+    UIButton *_skipBtn;
+    BOOL _expanded;
+    BOOL _skipping;
+}
+
+- (void)cancelIdleHide {
+    [_idleTimer invalidate];
+    _idleTimer = nil;
+}
+
+- (void)scheduleIdleHide {
+    [self cancelIdleHide];
+    if (!g_iosIdleHide || _bar.hidden || !self.window ||
+        UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    __weak GPTouchOverlayView *weakSelf = self;
+    _idleTimer = [NSTimer scheduledTimerWithTimeInterval:5.0 repeats:NO block:^(NSTimer *timer) {
+        GPTouchOverlayView *hud = weakSelf;
+        if (!hud || hud->_idleTimer != timer) return;
+        hud->_idleTimer = nil;
+        hud->_expanded = NO;
+        [hud refreshAppearance];
+        hud->_bar.hidden = YES;
+        hud->_wakeTarget.hidden = NO;
+    }];
+}
+
+- (void)wakeQuickBar {
+    _wakeTarget.hidden = YES;
+    _bar.hidden = NO;
+    [self syncFromRuntime];
+    [self scheduleIdleHide];
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    [self scheduleIdleHide];
+}
+
+- (void)onActive {
+    [self syncFromRuntime];
+    [self scheduleIdleHide];
+}
+
+- (void)dealloc {
+    [_idleTimer invalidate];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    return (hit == self) ? nil : hit;
+}
+
+- (UIButton *)hudButton:(NSString *)title actionId:(int)actionId accent:(BOOL)accent sel:(SEL)sel {
+    BOOL sup = (actionId == 0) || (hle_present_is_action_supported(actionId) != 0);
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *style = UIButtonConfiguration.plainButtonConfiguration;
+    style.contentInsets = NSDirectionalEdgeInsetsMake(6, 10, 6, 10);
+    style.baseForegroundColor = accent ? paperColor(0xfff1d0) : UIColor.whiteColor;
+    style.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *attrs) {
+        NSMutableDictionary *result = attrs.mutableCopy;
+        result[NSFontAttributeName] = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+        return result;
+    };
+    b.configuration = style;
+    [b setTitle:title forState:UIControlStateNormal];
+    b.backgroundColor = accent
+        ? [UIColor colorWithRed:0.36 green:0.20 blue:0.10 alpha:0.86]
+        : [UIColor colorWithRed:0.13 green:0.09 blue:0.09 alpha:0.78];
+    b.layer.cornerRadius = 11.0;
+    b.layer.borderWidth = 1.0;
+    b.layer.borderColor = [UIColor colorWithRed:0.86 green:0.63 blue:0.29 alpha:0.65].CGColor;
+    b.alpha = sup ? 1.0 : 0.44;
+    b.tag = actionId;
+    [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+    if (g_iosIdleHide) {
+        [b addTarget:self action:@selector(cancelIdleHide) forControlEvents:UIControlEventTouchDown];
+        [b addTarget:self action:@selector(scheduleIdleHide)
+             forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    }
+    return b;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    ios_apply_generated_ux_defaults();
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.backgroundColor = UIColor.clearColor;
+
+    _toggleBtn = [self hudButton:@"☰ 快捷栏" actionId:0 accent:NO sel:@selector(onToggle)];
+
+    UIButton *autoBtn     = [self hudButton:@"自动" actionId:HLE_QA_AUTO accent:NO sel:@selector(onAuto)];
+    _skipBtn              = [self hudButton:@"快进(关)" actionId:HLE_QA_SKIP_TOGGLE accent:NO sel:@selector(onSkip)];
+    UIButton *confirmBtn  = [self hudButton:@"确认" actionId:HLE_QA_CONFIRM accent:NO sel:@selector(onConfirm)];
+    UIButton *menuBtn     = [self hudButton:@"右键菜单" actionId:HLE_QA_CONTEXT_MENU accent:NO sel:@selector(onContextMenu)];
+    UIButton *saveBtn     = [self hudButton:@"存档" actionId:HLE_QA_SAVE accent:NO sel:@selector(onSave)];
+    UIButton *loadBtn     = [self hudButton:@"读档" actionId:HLE_QA_LOAD accent:NO sel:@selector(onLoad)];
+    UIButton *settingsBtn = [self hudButton:@"设置" actionId:HLE_QA_SETTINGS accent:NO sel:@selector(onSettings)];
+    UIButton *titleBtn    = [self hudButton:@"返回标题" actionId:HLE_QA_RETURN_TITLE accent:NO sel:@selector(onReturnTitle)];
+    UIButton *quitBtn     = [self hudButton:@"退出游戏" actionId:HLE_QA_QUIT_GAME accent:YES sel:@selector(onQuitGame)];
+
+    /* 3x3 layout: Row 3 places 设置 (settingsBtn) directly to the left of 返回标题 (titleBtn)! */
+    NSArray<NSArray<UIButton *> *> *rows = @[
+        @[autoBtn, _skipBtn, confirmBtn],
+        @[menuBtn, saveBtn, loadBtn],
+        @[settingsBtn, titleBtn, quitBtn],
+    ];
+    NSMutableArray<UIStackView *> *rowStacks = [NSMutableArray arrayWithCapacity:3];
+    for (NSArray<UIButton *> *triple in rows) {
+        UIStackView *rs = [[UIStackView alloc] initWithArrangedSubviews:triple];
+        rs.axis = UILayoutConstraintAxisHorizontal;
+        rs.distribution = UIStackViewDistributionFillEqually;
+        rs.spacing = 5.0;
+        [rowStacks addObject:rs];
+    }
+
+    UIStackView *grid = [[UIStackView alloc] initWithArrangedSubviews:rowStacks];
+    grid.axis = UILayoutConstraintAxisVertical;
+    grid.spacing = 5.0;
+    grid.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _panelCard = [[UIView alloc] initWithFrame:CGRectZero];
+    _panelCard.backgroundColor = [UIColor colorWithRed:0.09 green:0.06 blue:0.06 alpha:0.86];
+    _panelCard.layer.cornerRadius = 14.0;
+    _panelCard.layer.borderWidth = 1.0;
+    _panelCard.layer.borderColor = [UIColor colorWithRed:0.86 green:0.63 blue:0.29 alpha:0.55].CGColor;
+    _panelCard.hidden = YES;
+    [_panelCard addSubview:grid];
+    [NSLayoutConstraint activateConstraints:@[
+        [grid.topAnchor constraintEqualToAnchor:_panelCard.topAnchor constant:7.0],
+        [grid.bottomAnchor constraintEqualToAnchor:_panelCard.bottomAnchor constant:-7.0],
+        [grid.leadingAnchor constraintEqualToAnchor:_panelCard.leadingAnchor constant:7.0],
+        [grid.trailingAnchor constraintEqualToAnchor:_panelCard.trailingAnchor constant:-7.0],
+        [grid.widthAnchor constraintGreaterThanOrEqualToConstant:234.0],
+    ]];
+
+    UIStackView *outer = [[UIStackView alloc] initWithArrangedSubviews:@[_toggleBtn, _panelCard]];
+    outer.axis = UILayoutConstraintAxisVertical;
+    outer.alignment = UIStackViewAlignmentTrailing;
+    outer.spacing = 6.0;
+    outer.translatesAutoresizingMaskIntoConstraints = NO;
+    _bar = outer;
+    [self addSubview:outer];
+    if (g_iosIdleHide) {
+        // Alpha stays 1 for hit testing. This unpainted button alone consumes the wake tap.
+        _wakeTarget = [UIButton buttonWithType:UIButtonTypeCustom];
+        _wakeTarget.hidden = YES;
+        _wakeTarget.accessibilityLabel = @"唤回快捷栏";
+        _wakeTarget.translatesAutoresizingMaskIntoConstraints = NO;
+        [_wakeTarget addTarget:self action:@selector(wakeQuickBar) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_wakeTarget];
+        [NSLayoutConstraint activateConstraints:@[
+            [_wakeTarget.topAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.topAnchor],
+            [_wakeTarget.trailingAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.trailingAnchor],
+            [_wakeTarget.widthAnchor constraintEqualToConstant:48.0],
+            [_wakeTarget.heightAnchor constraintEqualToConstant:48.0],
+        ]];
+    }
+
+    [NSLayoutConstraint activateConstraints:@[
+        [outer.topAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.topAnchor constant:8.0],
+        [outer.trailingAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.trailingAnchor constant:-8.0],
+    ]];
+
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserver:self selector:@selector(resetQuickState)
+               name:UIApplicationWillResignActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(resetQuickState)
+               name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [nc addObserver:self selector:@selector(onActive)
+               name:UIApplicationDidBecomeActiveNotification object:nil];
+
+    [self syncFromRuntime];
+    return self;
+}
+
+- (void)syncFromRuntime {
+    _skipping = (hle_present_is_skip_active() != 0);
+    [self refreshAppearance];
+}
+
+- (void)refreshAppearance {
+    _panelCard.hidden = !_expanded;
+    if (_expanded) {
+        [_toggleBtn setTitle:@"✕ 收起菜单" forState:UIControlStateNormal];
+        _toggleBtn.alpha = 0.96;
+        _toggleBtn.backgroundColor = [UIColor colorWithRed:0.22 green:0.13 blue:0.12 alpha:0.90];
+    } else if (_skipping) {
+        [_toggleBtn setTitle:@"☰ 快进中" forState:UIControlStateNormal];
+        _toggleBtn.alpha = 0.92;
+        _toggleBtn.backgroundColor = [UIColor colorWithRed:0.43 green:0.23 blue:0.09 alpha:0.88];
+    } else {
+        [_toggleBtn setTitle:@"☰ 快捷栏" forState:UIControlStateNormal];
+        _toggleBtn.alpha = 0.68;
+        _toggleBtn.backgroundColor = [UIColor colorWithRed:0.13 green:0.09 blue:0.09 alpha:0.74];
+    }
+    [_skipBtn setTitle:_skipping ? @"快进(开)" : @"快进(关)" forState:UIControlStateNormal];
+    _skipBtn.backgroundColor = _skipping
+        ? [UIColor colorWithRed:0.46 green:0.25 blue:0.09 alpha:0.90]
+        : [UIColor colorWithRed:0.13 green:0.09 blue:0.09 alpha:0.78];
+}
+
+- (void)resetQuickState {
+    [self cancelIdleHide];
+    _expanded = NO;
+    (void)hle_present_trigger_quick_action(HLE_QA_SKIP_OFF);
+    _skipping = (hle_present_is_skip_active() != 0);
+    [self refreshAppearance];
+}
+
+- (void)notifyUnsupported:(NSString *)title {
+    UIViewController *vc = [self hostViewController];
+    if (!vc) return;
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"功能未启用"
+        message:[NSString stringWithFormat:@"当前游戏或场景不支持「%@」快捷操作。", title]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [vc presentViewController:a animated:YES completion:nil];
+}
+
+- (void)dispatchQuickAction:(int)action label:(NSString *)label collapse:(BOOL)collapse {
+    if (!hle_present_is_action_supported(action)) {
+        [self notifyUnsupported:label];
+        return;
+    }
+    int r = hle_present_trigger_quick_action(action);
+    if (r == HLE_QA_RES_UNSUPPORTED) {
+        [self notifyUnsupported:label];
+    }
+    if (collapse) _expanded = NO;
+    [self syncFromRuntime];
+}
+
+- (void)onToggle {
+    _expanded = !_expanded;
+    if (_expanded) _skipping = (hle_present_is_skip_active() != 0);
+    [self refreshAppearance];
+}
+
+- (void)onAuto { [self dispatchQuickAction:HLE_QA_AUTO label:@"自动" collapse:YES]; }
+- (void)onSkip { [self dispatchQuickAction:HLE_QA_SKIP_TOGGLE label:@"快进" collapse:NO]; }
+- (void)onConfirm { [self dispatchQuickAction:HLE_QA_CONFIRM label:@"确认" collapse:NO]; }
+- (void)onContextMenu { [self dispatchQuickAction:HLE_QA_CONTEXT_MENU label:@"右键菜单" collapse:YES]; }
+- (void)onSave { [self dispatchQuickAction:HLE_QA_SAVE label:@"存档" collapse:YES]; }
+- (void)onLoad { [self dispatchQuickAction:HLE_QA_LOAD label:@"读档" collapse:YES]; }
+- (void)onSettings { [self dispatchQuickAction:HLE_QA_SETTINGS label:@"设置" collapse:YES]; }
+
+- (UIViewController *)hostViewController {
+    UIResponder *r = self.nextResponder;
+    while (r && ![r isKindOfClass:UIViewController.class]) r = r.nextResponder;
+    return (UIViewController *)r ?: self.window.rootViewController;
+}
+
+- (void)onReturnTitle {
+    if (!hle_present_is_action_supported(HLE_QA_RETURN_TITLE)) {
+        [self notifyUnsupported:@"返回标题"];
+        return;
+    }
+    _expanded = NO;
+    [self refreshAppearance];
+    UIViewController *vc = [self hostViewController];
+    if (!vc) { [self dispatchQuickAction:HLE_QA_RETURN_TITLE label:@"返回标题" collapse:YES]; return; }
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"返回标题画面"
+        message:@"确定要返回游戏标题画面吗？未保存的进度可能会丢失。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"继续游戏" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"返回标题" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *act) {
+        [self dispatchQuickAction:HLE_QA_RETURN_TITLE label:@"返回标题" collapse:YES];
+    }]];
+    [vc presentViewController:a animated:YES completion:nil];
+}
+
+- (void)onQuitGame {
+    _expanded = NO;
+    [self refreshAppearance];
+    UIViewController *vc = [self hostViewController];
+    if (!vc) { (void)hle_present_trigger_quick_action(HLE_QA_QUIT_GAME); return; }
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"退出游戏"
+        message:@"确定要退出游戏吗？退出前会自动同步已写入的存档数据。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"退出游戏" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *act) {
+        ios_flush_urgent_saves();
+        [self dispatchQuickAction:HLE_QA_QUIT_GAME label:@"退出游戏" collapse:YES];
+    }]];
+    [vc presentViewController:a animated:YES completion:nil];
+}
+@end
+
+void ap_ios_show_game_window(SDL_Window *window) {
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(window, &info) || info.subsystem != SDL_SYSWM_UIKIT) return;
+    UIWindow *gameWindow = info.info.uikit.window;
+    if (!gameWindow || gameWindow == launcherWindow) return;
+    [gameWindow makeKeyAndVisible];
+    launcherWindow.hidden = YES;
+    if (g_iosShowQuickBar && gameWindow.rootViewController.view) {
+        BOOL hasHud = NO;
+        for (UIView *v in gameWindow.rootViewController.view.subviews) {
+            if ([v isKindOfClass:GPTouchOverlayView.class]) { hasHud = YES; break; }
+        }
+        if (!hasHud) {
+            GPTouchOverlayView *hud = [[GPTouchOverlayView alloc] initWithFrame:gameWindow.rootViewController.view.bounds];
+            [gameWindow.rootViewController.view addSubview:hud];
+        }
+    }
+    if (@available(iOS 16.0, *)) {
+        UIWindowScene *scene = gameWindow.windowScene;
+        if (scene) {
+            UIWindowSceneGeometryPreferencesIOS *prefs =
+                [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscape];
+            [scene requestGeometryUpdateWithPreferences:prefs errorHandler:nil];
+        }
+    }
+}
+
+/* ---- Cute Pastel Scrapbook / Craft-Paper Launcher Theme ---- */
+typedef NS_ENUM(NSInteger, GPPickerKind) { GPPickerFolder, GPPickerDataArchive, GPPickerSaveRestore, GPPickerSaveExport };
+
+static void stitch(CAShapeLayer *layer, CGRect bounds, CGFloat inset, CGFloat radius) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.frame = bounds;
+    CGRect r = CGRectInset(layer.bounds, inset, inset);
+    layer.path = CGRectIsEmpty(r) ? nil : [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:radius].CGPath;
+    [CATransaction commit];
+}
+
+static CAShapeLayer *seamLayer(unsigned color) {
+    CAShapeLayer *layer = [CAShapeLayer layer];
+    layer.fillColor = UIColor.clearColor.CGColor;
+    layer.strokeColor = paperColor(color).CGColor;
+    layer.lineWidth = 1.0;
+    layer.lineDashPattern = @[@5, @3];
+    return layer;
+}
+
+@interface GPPaper : UIView
+- (instancetype)initWithColor:(unsigned)color hem:(unsigned)hem radius:(CGFloat)radius;
+@end
+
+@implementation GPPaper {
+    CAShapeLayer *_hem;
+    CGFloat _radius;
+}
+- (instancetype)initWithColor:(unsigned)color hem:(unsigned)hem radius:(CGFloat)radius {
+    if (!(self = [super initWithFrame:CGRectZero])) return nil;
+    _radius = radius;
+    self.backgroundColor = paperColor(color);
+    self.layer.cornerRadius = radius;
+    self.layer.borderWidth = 1.6;
+    self.layer.borderColor = UIColor.whiteColor.CGColor;
+    _hem = seamLayer(hem);
+    [self.layer addSublayer:_hem];
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    stitch(_hem, self.bounds, 5.0, MAX(4.0, _radius - 5.0));
+}
+@end
+
+@interface GPSticker : UIButton
+- (void)decorate:(unsigned)line radius:(CGFloat)radius;
+@end
+
+@implementation GPSticker {
+    CAShapeLayer *_hem;
+    CGFloat _radius;
+}
+- (void)decorate:(unsigned)line radius:(CGFloat)radius {
+    _radius = radius;
+    _hem = seamLayer(line);
+    [self.layer addSublayer:_hem];
+    self.layer.shadowColor = paperColor(0x867050).CGColor;
+    self.layer.shadowOpacity = 0.18;
+    self.layer.shadowRadius = 3.0;
+    self.layer.shadowOffset = CGSizeMake(0, 2);
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    stitch(_hem, self.bounds, 5.0, MAX(5.0, _radius - 5.0));
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:_radius].CGPath;
+    [CATransaction commit];
+}
+@end
+
+static void drawWashiTape(CGContextRef ctx, CGPoint center, CGSize size, CGFloat angleDeg, unsigned fillHex, BOOL dots) {
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx, center.x, center.y);
+    CGContextRotateCTM(ctx, angleDeg * M_PI / 180.0);
+    CGRect r = CGRectMake(-size.width * 0.5, -size.height * 0.5, size.width, size.height);
+    [[UIColor colorWithWhite:0.06 alpha:0.12] setFill];
+    [[UIBezierPath bezierPathWithRoundedRect:CGRectOffset(r, 1.5, 2.5) cornerRadius:3.0] fill];
+    [paperColor(fillHex) setFill];
+    UIBezierPath *body = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:3.0];
+    [body fill];
+    [body addClip];
+    [[UIColor colorWithWhite:1.0 alpha:0.46] setFill];
+    if (dots) {
+        for (int row = -1; row <= 1; row += 2) {
+            for (int i = -3; i <= 3; i++) {
+                CGFloat cx = (i + (row > 0 ? 0.5 : 0.0)) * size.width / 7.0;
+                CGFloat cy = row * size.height * 0.24;
+                CGFloat rad = size.height * 0.09;
+                [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(cx - rad, cy - rad, rad * 2, rad * 2)] fill];
+            }
+        }
+    } else {
+        for (int i = -5; i <= 5; i++) {
+            CGFloat x0 = i * size.width / 10.0;
+            UIRectFill(CGRectMake(x0, -size.height * 0.5, 0.45 * size.width / 10.0, size.height));
+        }
+    }
+    CGContextRestoreGState(ctx);
+}
+
+static void drawSmallStar(CGContextRef ctx, CGPoint center, CGFloat r, unsigned hexColor) {
+    CGContextSaveGState(ctx);
+    UIBezierPath *star = [UIBezierPath bezierPath];
+    for (int i = 0; i < 8; i++) {
+        CGFloat a = i * M_PI_4 - M_PI_2;
+        CGFloat len = (i % 2 ? 0.42 : 1.0) * r;
+        CGPoint pt = CGPointMake(center.x + cos(a) * len, center.y + sin(a) * len);
+        if (i == 0) [star moveToPoint:pt]; else [star addLineToPoint:pt];
+    }
+    [star closePath];
+    [paperColor(hexColor) setFill];
+    [star fill];
+    CGContextRestoreGState(ctx);
+}
+
+static void drawCuteFlower(CGContextRef ctx, CGPoint center, CGFloat r, unsigned petalHex, unsigned coreHex) {
+    CGContextSaveGState(ctx);
+    [paperColor(petalHex) setFill];
+    for (int i = 0; i < 5; i++) {
+        CGFloat a = i * M_PI * 2.0 / 5.0 - M_PI_2;
+        CGFloat px = center.x + cos(a) * r * 0.62;
+        CGFloat py = center.y + sin(a) * r * 0.62;
+        CGFloat pr = r * 0.46;
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(px - pr, py - pr, pr * 2, pr * 2)] fill];
+    }
+    [paperColor(coreHex) setFill];
+    CGFloat cr = r * 0.34;
+    [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(center.x - cr, center.y - cr, cr * 2, cr * 2)] fill];
+    CGContextRestoreGState(ctx);
+}
+
+/** High-Definition Game Main Visual Postcard View (`GPHeroView`) with bounded async ImageIO decode. */
+static UIImage *decodeBoundedHeroImageAtPath(NSString *path, CGFloat maxPixelDim) {
+    if (!path.length) return nil;
+    NSURL *url = [NSURL fileURLWithPath:path];
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    if (!src) return nil;
+    NSDictionary *opts = @{
+        (__bridge id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (__bridge id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (__bridge id)kCGImageSourceShouldCacheImmediately: @YES,
+        (__bridge id)kCGImageSourceThumbnailMaxPixelSize: @(MAX(640, (int)maxPixelDim)),
+    };
+    CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+    CFRelease(src);
+    if (!cg) return nil;
+    UIImage *img = [UIImage imageWithCGImage:cg scale:1.0 orientation:UIImageOrientationUp];
+    CGImageRelease(cg);
+    return img;
+}
+
+@interface GPHeroView : UIView
+- (void)reloadWithActiveFolder:(NSURL *)folder fallbackTitle:(NSString *)title;
+- (void)evictCachedArt;
+@end
+
+@implementation GPHeroView {
+    UIImage *_art;
+    NSString *_fallbackTitle;
+    NSString *_loadedKey;
+    atomic_uint _loadGen;
+}
+
+- (instancetype)init {
+    if (!(self = [super initWithFrame:CGRectZero])) return nil;
+    self.opaque = NO;
+    self.contentMode = UIViewContentModeRedraw;
+    return self;
+}
+
+- (void)evictCachedArt {
+    atomic_fetch_add(&_loadGen, 1u);
+    _loadedKey = nil;
+    _art = nil;
+    [self setNeedsDisplay];
+}
+
+- (void)reloadWithActiveFolder:(NSURL *)folder fallbackTitle:(NSString *)title {
+    _fallbackTitle = title;
+    NSString *key = folder.path ?: @"<bundle>";
+    if (_art && [_loadedKey isEqualToString:key]) {
+        return;
+    }
+    unsigned gen = atomic_fetch_add(&_loadGen, 1u) + 1u;
+    CGFloat maxDim = (NSProcessInfo.processInfo.physicalMemory <= (3800ULL * 1024ULL * 1024ULL)) ? 1280.0 : 1920.0;
+    NSURL *folderSnap = folder;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (atomic_load(&self->_loadGen) != gen) return;
+        NSString *chosenPath = nil;
+        for (NSString *name in @[@"launcher_hero@3x", @"launcher_hero", @"gp_launcher_hero", @"ap_launcher_hero", @"ap_launcher_sprite"]) {
+            for (NSString *ext in @[@"webp", @"png", @"jpg"]) {
+                NSString *p = [NSBundle.mainBundle pathForResource:name ofType:ext];
+                if (p) { chosenPath = p; break; }
+            }
+            if (chosenPath) break;
+        }
+        if (!chosenPath && folderSnap) {
+            for (NSString *fn in @[@"launcher_hero.webp", @"launcher_hero.png", @"launcher_hero.jpg"]) {
+                NSURL *u = [folderSnap URLByAppendingPathComponent:fn];
+                if ([NSFileManager.defaultManager fileExistsAtPath:u.path]) {
+                    chosenPath = u.path;
+                    break;
+                }
+            }
+        }
+        UIImage *decoded = chosenPath ? decodeBoundedHeroImageAtPath(chosenPath, maxDim) : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (atomic_load(&self->_loadGen) != gen) return;
+            self->_art = decoded;
+            self->_loadedKey = key;
+            [self setNeedsDisplay];
+        });
+    });
+    [self setNeedsDisplay];
+}
+
+- (void)drawRect:(CGRect)rect {
+    (void)rect;
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    if (w <= 8.0 || h <= 8.0) return;
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+
+    CGFloat pad = 6.0, matPad = 6.5;
+    CGFloat availW = MAX(1.0, w - 2.0 * pad), availH = MAX(1.0, h - 2.0 * pad);
+    CGFloat aspect = (_art && _art.size.width > 0 && _art.size.height > 0)
+        ? MIN(2.15, MAX(1.25, _art.size.width / _art.size.height)) : (16.0 / 9.0);
+    CGFloat innerMaxW = MAX(1.0, availW - 2.0 * matPad), innerMaxH = MAX(1.0, availH - 2.0 * matPad);
+    CGFloat iw = innerMaxW, ih = iw / aspect;
+    if (ih > innerMaxH) { ih = innerMaxH; iw = ih * aspect; }
+    CGFloat mw = iw + 2.0 * matPad, mh = ih + 2.0 * matPad;
+    CGFloat mx = (w - mw) * 0.5, my = (h - mh) * 0.5;
+
+    CGRect matRect = CGRectMake(mx, my, mw, mh);
+    CGFloat outerR = 17.0, innerR = 12.0;
+
+    [[paperColor(0x4a3328) colorWithAlphaComponent:0.14] setFill];
+    [[UIBezierPath bezierPathWithRoundedRect:CGRectOffset(matRect, 1.5, 3.5) cornerRadius:outerR] fill];
+
+    UIBezierPath *matPath = [UIBezierPath bezierPathWithRoundedRect:matRect cornerRadius:outerR];
+    CGContextSaveGState(ctx);
+    [matPath addClip];
+    NSArray *matColors = @[(__bridge id)paperColor(0xfffdf8).CGColor, (__bridge id)paperColor(0xf6ead4).CGColor];
+    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+    CGGradientRef grad = CGGradientCreateWithColors(rgb, (__bridge CFArrayRef)matColors, NULL);
+    CGContextDrawLinearGradient(ctx, grad, CGPointMake(0, CGRectGetMinY(matRect)), CGPointMake(0, CGRectGetMaxY(matRect)), 0);
+    CGGradientRelease(grad);
+    CGColorSpaceRelease(rgb);
+    CGContextRestoreGState(ctx);
+
+    [UIColor.whiteColor setStroke];
+    matPath.lineWidth = 1.8;
+    [matPath stroke];
+
+    UIBezierPath *stitchPath = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(matRect, 3.2, 3.2) cornerRadius:MAX(3.0, outerR - 3.0)];
+    [[paperColor(0xceab79) colorWithAlphaComponent:0.65] setStroke];
+    CGFloat dash[] = {3.5, 2.5};
+    [stitchPath setLineDash:dash count:2 phase:0];
+    stitchPath.lineWidth = 0.9;
+    [stitchPath stroke];
+
+    CGRect imgRect = CGRectMake(mx + matPad, my + matPad, iw, ih);
+    UIBezierPath *imgClip = [UIBezierPath bezierPathWithRoundedRect:imgRect cornerRadius:innerR];
+    CGContextSaveGState(ctx);
+    [imgClip addClip];
+    if (_art && _art.size.width > 0 && _art.size.height > 0) {
+        CGFloat scale = MAX(imgRect.size.width / _art.size.width, imgRect.size.height / _art.size.height);
+        CGFloat dw = _art.size.width * scale, dh = _art.size.height * scale;
+        [_art drawInRect:CGRectMake(CGRectGetMidX(imgRect) - dw * 0.5, CGRectGetMidY(imgRect) - dh * 0.5, dw, dh)];
+    } else {
+        NSArray *bgColors = @[(__bridge id)paperColor(0xffe5ec).CGColor,
+                              (__bridge id)paperColor(0xfff4d9).CGColor,
+                              (__bridge id)paperColor(0xdff2fb).CGColor];
+        CGColorSpaceRef brgb = CGColorSpaceCreateDeviceRGB();
+        CGGradientRef bgrad = CGGradientCreateWithColors(brgb, (__bridge CFArrayRef)bgColors, NULL);
+        CGContextDrawLinearGradient(ctx, bgrad, imgRect.origin, CGPointMake(CGRectGetMaxX(imgRect), CGRectGetMaxY(imgRect)), 0);
+        CGGradientRelease(bgrad);
+        CGColorSpaceRelease(brgb);
+        drawCuteFlower(ctx, CGPointMake(imgRect.origin.x + iw * 0.18, imgRect.origin.y + ih * 0.28), 13.0, 0xffb8c9, 0xf4bc42);
+        drawCuteFlower(ctx, CGPointMake(CGRectGetMaxX(imgRect) - iw * 0.16, CGRectGetMaxY(imgRect) - ih * 0.24), 15.0, 0xbde3fa, 0xf4bc42);
+        NSDictionary *attrs = @{
+            NSFontAttributeName: roundedFont(15.0, UIFontTextStyleHeadline, UIFontWeightBold),
+            NSForegroundColorAttributeName: inkColor()
+        };
+        NSString *t = _fallbackTitle ?: @"Galgame HD";
+        CGSize ts = [t sizeWithAttributes:attrs];
+        [t drawAtPoint:CGPointMake(CGRectGetMidX(imgRect) - ts.width * 0.5, CGRectGetMidY(imgRect) - ts.height * 0.5) withAttributes:attrs];
+    }
+    CGContextRestoreGState(ctx);
+
+    [[UIColor colorWithWhite:1.0 alpha:0.42] setStroke];
+    imgClip.lineWidth = 1.1;
+    [imgClip stroke];
+
+    drawWashiTape(ctx, CGPointMake(CGRectGetMinX(matRect) + 26.0, CGRectGetMinY(matRect) + 5.0), CGSizeMake(50.0, 13.0), -22.0, 0xffadc0, NO);
+    drawWashiTape(ctx, CGPointMake(CGRectGetMaxX(matRect) - 26.0, CGRectGetMaxY(matRect) - 5.0), CGSizeMake(48.0, 13.0), -18.0, 0xffe18d, YES);
+    drawCuteFlower(ctx, CGPointMake(CGRectGetMaxX(matRect) - 12.0, CGRectGetMinY(matRect) + 10.0), 7.5, 0xffc2d1, 0xf4bc42);
+    drawSmallStar(ctx, CGPointMake(CGRectGetMinX(matRect) + 12.0, CGRectGetMaxY(matRect) - 10.0), 5.5, 0x70b894);
+}
+@end
+
+@interface GPLauncher : UIViewController <UIDocumentPickerDelegate>
+@property (nonatomic, strong) GPGameData *store;
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) UIView *canvasView;
+@property (nonatomic, strong) UILabel *titleLabel, *subtitleLabel, *statusLabel, *footLabel, *guideTitleLabel, *guideBodyLabel;
+@property (nonatomic, strong) GPPaper *subtitlePaper, *headerCard, *statusPaper, *helpCardView;
+@property (nonatomic, strong) UIProgressView *progressBar;
+@property (nonatomic, strong) GPHeroView *hero;
+@property (nonatomic, strong) UIButton *launchButton, *originalButton, *importButton, *dataPakButton, *exportButton, *restoreButton;
+@property (nonatomic, strong) UIButton *dialogueSizeButton, *fpsButton, *quickBarButton, *cancelButton;
+@property (nonatomic) NSInteger selectedFps, selectedDialogueSize;
+@property (nonatomic) BOOL selectedShowQuickBar, selectedIdleHide, restoreOverwriteMode;
+@property (nonatomic) GPPickerKind pickerKind;
+@property (nonatomic, strong) NSURL *exportTempDirectory;
+@property (nonatomic, copy) NSString *pendingRecoveryError;
+@property (nonatomic) BOOL working, resourceOperation, playing, played;
+@end
+
+@implementation GPLauncher
+
+static BOOL isLowMemoryIOSDevice(void) {
+    return NSProcessInfo.processInfo.physicalMemory <= (3800ULL * 1024ULL * 1024ULL);
+}
+
+static int recommendedIOSCacheMb(void) {
+    unsigned long long mem = NSProcessInfo.processInfo.physicalMemory;
+    if (mem <= 3800ULL * 1024ULL * 1024ULL) return 48;
+    if (mem <= 5800ULL * 1024ULL * 1024ULL) return 96;
+    return 160;
+}
+
+- (UIButton *)action:(NSString *)text caption:(NSString *)caption icon:(NSString *)icon
+                fill:(unsigned)fill line:(unsigned)line primary:(BOOL)primary selector:(SEL)target {
+    UIButtonConfiguration *config = UIButtonConfiguration.plainButtonConfiguration;
+    config.baseForegroundColor = primary ? paperColor(0x6e1d32) : inkColor();
+    config.background.backgroundColor = paperColor(fill);
+    config.background.strokeColor = UIColor.whiteColor;
+    config.background.strokeWidth = 1.6;
+    CGFloat radius = primary ? 26.0 : 16.0;
+    config.background.cornerRadius = radius;
+    config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+    config.title = text;
+    config.subtitle = caption;
+    config.titlePadding = 2.0;
+    config.image = [UIImage systemImageNamed:icon withConfiguration:[UIImageSymbolConfiguration
+        configurationWithPointSize:primary ? 21 : 16 weight:UIImageSymbolWeightSemibold]];
+    config.imagePadding = primary ? 11 : 7;
+    config.contentInsets = NSDirectionalEdgeInsetsMake(7, 11, 7, 11);
+    config.titleAlignment = primary ? UIButtonConfigurationTitleAlignmentCenter : UIButtonConfigurationTitleAlignmentLeading;
+    config.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *a) {
+        NSMutableDictionary *r = [a mutableCopy];
+        r[NSFontAttributeName] = roundedFont(primary ? 21 : 13.5, UIFontTextStyleBody, UIFontWeightBold);
+        return r;
+    };
+    config.subtitleTextAttributesTransformer = ^NSDictionary *(NSDictionary *a) {
+        NSMutableDictionary *r = [a mutableCopy];
+        r[NSFontAttributeName] = roundedFont(10.5, UIFontTextStyleCaption1, UIFontWeightMedium);
+        r[NSForegroundColorAttributeName] = mutedColor();
+        return r;
+    };
+    GPSticker *btn = [[GPSticker alloc] initWithFrame:CGRectZero];
+    btn.configuration = config;
+    [btn decorate:line radius:radius];
+    btn.contentHorizontalAlignment = primary ? UIControlContentHorizontalAlignmentCenter : UIControlContentHorizontalAlignmentLeading;
+    [btn addTarget:self action:target forControlEvents:UIControlEventTouchUpInside];
+    return btn;
+}
+
+- (UILabel *)label:(NSString *)text size:(CGFloat)size style:(UIFontTextStyle)style bold:(BOOL)bold color:(UIColor *)tone {
+    UILabel *l = [UILabel new];
+    l.text = text;
+    l.textAlignment = NSTextAlignmentCenter;
+    l.numberOfLines = 0;
+    l.textColor = tone;
+    l.font = roundedFont(size, style, bold ? UIFontWeightBold : UIFontWeightMedium);
+    return l;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    ios_apply_generated_ux_defaults();
+    self.store = [GPGameData new];
+    [self.store ensureDocumentsGuide];
+    NSError *recErr = nil;
+    if (![GPSaveBackup recoverPendingTransactionAtRoot:self.store.userDataURL
+                                             profileId:self.store.profileId
+                                                 error:&recErr]) {
+        self.pendingRecoveryError = recErr.localizedDescription ?: @"存档事务尚未完成恢复";
+    }
+
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(onLowMemoryWarning)
+                                               name:UIApplicationDidReceiveMemoryWarningNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(onWillLeaveForeground)
+                                               name:UIApplicationWillResignActiveNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(onWillLeaveForeground)
+                                               name:UIApplicationDidEnterBackgroundNotification object:nil];
+
+    self.view.backgroundColor = paperColor(0xfbf3df);
+    self.scrollView = [UIScrollView new];
+    self.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    self.scrollView.showsHorizontalScrollIndicator = NO;
+    [self.view addSubview:self.scrollView];
+    self.canvasView = [UIView new];
+    [self.scrollView addSubview:self.canvasView];
+
+    self.titleLabel = [self label:@"__PROJECT_SLUG__ Recomp Engine" size:22 style:UIFontTextStyleLargeTitle bold:YES color:inkColor()];
+    self.subtitleLabel = [self label:self.store.displayName size:14 style:UIFontTextStyleBody bold:YES color:inkColor()];
+    self.subtitlePaper = [[GPPaper alloc] initWithColor:0xffe5ea hem:0xc66c7f radius:10];
+    [self.subtitlePaper addSubview:self.subtitleLabel];
+    self.headerCard = [[GPPaper alloc] initWithColor:0xf8ecd5 hem:0xceab79 radius:20];
+    [self.headerCard addSubview:self.titleLabel];
+    [self.headerCard addSubview:self.subtitlePaper];
+
+    self.statusLabel = [self label:@"" size:12.5 style:UIFontTextStyleSubheadline bold:YES color:paperColor(0x25523b)];
+    self.statusPaper = [[GPPaper alloc] initWithColor:0xe3f4ea hem:0x4f8769 radius:15];
+    [self.statusPaper addSubview:self.statusLabel];
+
+    self.hero = [GPHeroView new];
+    self.progressBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+    self.progressBar.progressTintColor = paperColor(0xc6536a);
+
+    self.launchButton  = [self action:@"启动游戏" caption:@"校验就绪后一键进入" icon:@"play.fill" fill:0xffcfd8 line:0xc6536a primary:YES selector:@selector(play)];
+    self.originalButton = [self action:@"启动原版游戏（日文）" caption:nil icon:@"play.circle" fill:0xe3f4ea line:0x4f8769 primary:NO selector:@selector(playOriginal)];
+    self.importButton  = [self action:@"导入游戏文件夹" caption:@"支持应用目录直扫" icon:@"folder" fill:0xffedbb line:0xb67a22 primary:NO selector:@selector(pickFolder)];
+    self.dataPakButton = [self action:@"导入离线数据包" caption:@"支持加密 .PAK / .ZIP" icon:@"doc.zipper" fill:0xe2f1fa line:0x416e8f primary:NO selector:@selector(pickDataPak)];
+    self.exportButton  = [self action:@"导出存档备份" caption:@"跨端互通 .ZIP" icon:@"square.and.arrow.up" fill:0xfce4d1 line:0xa8552f primary:NO selector:@selector(exportSave)];
+    self.restoreButton = [self action:@"从备份恢复存档" caption:@"支持空槽合并/覆盖" icon:@"arrow.uturn.backward" fill:0xf2e2f4 line:0x794982 primary:NO selector:@selector(pickRestore)];
+
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    NSInteger savedDlg = [ud integerForKey:@"gp_dialogue_size"];
+    self.selectedDialogueSize = (savedDlg == 115 || savedDlg == 130) ? savedDlg : 100;
+    self.dialogueSizeButton = [self action:@"对话字号 · 100%" caption:@"手机推荐 115%~130%" icon:@"textformat.size" fill:0xfce4d1 line:0xa8552f primary:NO selector:@selector(chooseDialogueSize)];
+
+    if ([ud objectForKey:@"gp_fps_limit"]) {
+        self.selectedFps = ([ud integerForKey:@"gp_fps_limit"] == 30) ? 30 : 60;
+    } else {
+        self.selectedFps = isLowMemoryIOSDevice() ? 30 : 60;
+    }
+    self.fpsButton = [self action:@"帧率 · 60帧流畅" caption:@"老设备推荐 30 帧降温" icon:@"speedometer" fill:0xe3f4ea line:0x4f8769 primary:NO selector:@selector(chooseFps)];
+
+    self.selectedShowQuickBar = [ud objectForKey:@"gp_show_quick_bar"]
+        ? [ud boolForKey:@"gp_show_quick_bar"]
+#ifdef GP_UX_SHOW_QUICK_BAR_DEFAULT
+        : (GP_UX_SHOW_QUICK_BAR_DEFAULT != 0);
+#else
+        : YES;
+#endif
+    self.selectedIdleHide = self.selectedShowQuickBar && [ud boolForKey:@"gp_quick_bar_hide_idle"];
+    self.quickBarButton = [self action:@"右上角快捷栏 · 显示" caption:@"自动/快进/确认/右键/存读档/设置/回标题/退出" icon:@"list.bullet.rectangle" fill:0xf2e2f4 line:0x794982 primary:NO selector:@selector(chooseQuickBar)];
+
+    self.cancelButton = [self action:@"取消导入" caption:nil icon:@"xmark" fill:0xf7ead2 line:0xc69b5a primary:NO selector:@selector(cancelImport)];
+
+    self.guideTitleLabel = [self label:@"默认触控手势与快捷栏说明" size:12.5 style:UIFontTextStyleSubheadline bold:YES color:inkColor()];
+    self.guideBodyLabel = [self label:@"• 单指点击：鼠标左键　• 双指点击：鼠标右键　• 上下拖动：鼠标中键滚动\n"
+                                      @"• 左划：存档　• 右划：读档（因游戏而异，可在配置调整）\n"
+                                      @"• 右上角「☰ 快捷栏」：自动 / 快进 / 确认 / 右键菜单 / 存档 / 读档 / 设置 / 返回标题 / 退出游戏"
+                                 size:11.5 style:UIFontTextStyleFootnote bold:NO color:mutedColor()];
+    self.helpCardView = [[GPPaper alloc] initWithColor:0xfaf0dc hem:0xd1af7e radius:14];
+    [self.helpCardView addSubview:self.guideTitleLabel];
+    [self.helpCardView addSubview:self.guideBodyLabel];
+
+    self.footLabel = [self label:@"存档独立保存在 UserData · 支持跨端 ZIP 备份互通 · 老设备自动启用低内存缓存分级"
+                            size:11.0 style:UIFontTextStyleFootnote bold:NO color:mutedColor()];
+
+    for (UIView *v in @[self.headerCard, self.statusPaper, self.hero, self.progressBar, self.cancelButton,
+                        self.launchButton, self.originalButton, self.importButton, self.dataPakButton, self.exportButton, self.restoreButton,
+                        self.dialogueSizeButton, self.fpsButton, self.quickBarButton, self.helpCardView, self.footLabel]) {
+        [self.canvasView addSubview:v];
+    }
+    [self updateControls];
+}
+
+- (void)onLowMemoryWarning {
+    [self.hero evictCachedArt];
+    (void)hle_mem_trim_cache(0u);
+    (void)hle_path_trim_cache(0u);
+}
+
+- (void)onWillLeaveForeground {
+    if (self.playing) {
+        (void)hle_present_trigger_quick_action(HLE_QA_SKIP_OFF);
+        ios_flush_urgent_saves();
+    } else {
+        [self.hero evictCachedArt];
+    }
+}
+
+- (CGFloat)measureButton:(UIButton *)btn width:(CGFloat)width minHeight:(CGFloat)minH {
+    [btn updateConfiguration];
+    CGSize s = [btn sizeThatFits:CGSizeMake(MAX(1.0, width), CGFLOAT_MAX)];
+    return MAX(minH, ceil(s.height));
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGRect safe = UIEdgeInsetsInsetRect(self.view.bounds, self.view.safeAreaInsets);
+    CGFloat W = safe.size.width, H = safe.size.height;
+    if (W <= 0 || H <= 0) return;
+    self.scrollView.frame = safe;
+
+    BOOL spread = (W >= 640.0 && W > H);
+    BOOL showProg = (self.working && self.resourceOperation);
+    self.progressBar.hidden = !showProg;
+    self.cancelButton.hidden = !showProg;
+    CGFloat sp = 8.0, gap = 8.0;
+
+    if (spread) {
+        CGFloat totalW = MIN(MAX(1.0, W - 28.0), 940.0), paneGap = 16.0;
+        CGFloat leftW = floor((totalW - paneGap) * 0.48), rightW = totalW - paneGap - leftW;
+        CGFloat leftX = round((W - totalW) * 0.5), rightX = leftX + leftW + paneGap;
+
+        CGSize ts = [self.titleLabel sizeThatFits:CGSizeMake(leftW - 24, CGFLOAT_MAX)];
+        CGSize ss = [self.subtitleLabel sizeThatFits:CGSizeMake(leftW - 48, CGFLOAT_MAX)];
+        CGFloat headerH = 22.0 + ceil(ts.height) + ceil(ss.height) + 8.0;
+        CGSize stSz = [self.statusLabel sizeThatFits:CGSizeMake(leftW - 24, CGFLOAT_MAX)];
+        CGFloat pillW = MIN(leftW, ceil(stSz.width) + 24), pillH = MAX(30, ceil(stSz.height) + 12);
+        CGFloat heroH = MAX(160.0, MIN(240.0, round(leftW * 9.0 / 16.0) + 20.0));
+        CGFloat footH = ceil([self.footLabel sizeThatFits:CGSizeMake(leftW, CGFLOAT_MAX)].height);
+        CGFloat leftH = headerH + sp + pillH + sp + heroH + sp + footH;
+
+        CGFloat halfW = floor((rightW - gap) * 0.5), halfW2 = rightW - gap - halfW;
+        CGFloat playH = [self measureButton:self.launchButton width:rightW minHeight:58];
+        CGFloat originalH = [self measureButton:self.originalButton width:rightW minHeight:48];
+        CGFloat impH  = MAX([self measureButton:self.importButton width:halfW minHeight:48], [self measureButton:self.dataPakButton width:halfW2 minHeight:48]);
+        CGFloat savH  = MAX([self measureButton:self.exportButton width:halfW minHeight:48], [self measureButton:self.restoreButton width:halfW2 minHeight:48]);
+        CGFloat optH  = MAX([self measureButton:self.dialogueSizeButton width:halfW minHeight:48], [self measureButton:self.fpsButton width:halfW2 minHeight:48]);
+        CGFloat qbH   = [self measureButton:self.quickBarButton width:rightW minHeight:48];
+        CGSize gts = [self.guideTitleLabel sizeThatFits:CGSizeMake(rightW - 20, CGFLOAT_MAX)];
+        CGSize gbs = [self.guideBodyLabel sizeThatFits:CGSizeMake(rightW - 20, CGFLOAT_MAX)];
+        CGFloat helpH = 20.0 + ceil(gts.height) + ceil(gbs.height);
+        CGFloat rightH = playH + sp + originalH + sp + impH + sp + savH + sp + optH + sp + qbH + sp + helpH + (showProg ? 64.0 : 0.0);
+
+        CGFloat contentH = MAX(H, MAX(leftH, rightH) + 24.0);
+        CGFloat ly = MAX(10.0, round((contentH - leftH) * 0.5));
+        self.headerCard.frame = CGRectMake(leftX, ly, leftW, headerH);
+        self.titleLabel.frame = CGRectMake(12, 9, leftW - 24, ceil(ts.height));
+        CGFloat subW = MIN(leftW - 24, ceil(ss.width) + 24);
+        self.subtitlePaper.frame = CGRectMake(round((leftW - subW) * 0.5), 13 + ceil(ts.height), subW, ceil(ss.height) + 8);
+        self.subtitleLabel.frame = CGRectMake(12, 4, subW - 24, ceil(ss.height));
+        ly += headerH + sp;
+
+        self.statusPaper.frame = CGRectMake(leftX + round((leftW - pillW) * 0.5), ly, pillW, pillH);
+        self.statusLabel.frame = CGRectMake(12, 6, pillW - 24, pillH - 12);
+        ly += pillH + sp;
+
+        self.hero.frame = CGRectMake(leftX, ly, leftW, heroH);
+        ly += heroH + sp;
+        self.footLabel.frame = CGRectMake(leftX, ly, leftW, footH);
+
+        CGFloat ry = MAX(10.0, round((contentH - rightH) * 0.5));
+        if (showProg) {
+            self.progressBar.frame = CGRectMake(rightX, ry, rightW, 6); ry += 14;
+            self.cancelButton.frame = CGRectMake(rightX, ry, rightW, 44); ry += 50;
+        }
+        self.launchButton.frame = CGRectMake(rightX, ry, rightW, playH); ry += playH + sp;
+        self.originalButton.frame = CGRectMake(rightX, ry, rightW, originalH); ry += originalH + sp;
+        self.importButton.frame = CGRectMake(rightX, ry, halfW, impH);
+        self.dataPakButton.frame = CGRectMake(rightX + halfW + gap, ry, halfW2, impH); ry += impH + sp;
+        self.exportButton.frame = CGRectMake(rightX, ry, halfW, savH);
+        self.restoreButton.frame = CGRectMake(rightX + halfW + gap, ry, halfW2, savH); ry += savH + sp;
+        self.dialogueSizeButton.frame = CGRectMake(rightX, ry, halfW, optH);
+        self.fpsButton.frame = CGRectMake(rightX + halfW + gap, ry, halfW2, optH); ry += optH + sp;
+        self.quickBarButton.frame = CGRectMake(rightX, ry, rightW, qbH); ry += qbH + sp;
+        self.helpCardView.frame = CGRectMake(rightX, ry, rightW, helpH);
+        self.guideTitleLabel.frame = CGRectMake(10, 8, rightW - 20, ceil(gts.height));
+        self.guideBodyLabel.frame = CGRectMake(10, 12 + ceil(gts.height), rightW - 20, ceil(gbs.height));
+
+        self.canvasView.frame = CGRectMake(0, 0, W, contentH);
+        self.scrollView.contentSize = CGSizeMake(W, contentH);
+    } else {
+        CGFloat colW = MIN(MAX(1.0, W - 28.0), 510.0), colX = round((W - colW) * 0.5);
+        CGSize ts = [self.titleLabel sizeThatFits:CGSizeMake(colW - 24, CGFLOAT_MAX)];
+        CGSize ss = [self.subtitleLabel sizeThatFits:CGSizeMake(colW - 48, CGFLOAT_MAX)];
+        CGFloat headerH = 22.0 + ceil(ts.height) + ceil(ss.height) + 8.0;
+        CGSize stSz = [self.statusLabel sizeThatFits:CGSizeMake(colW - 24, CGFLOAT_MAX)];
+        CGFloat pillW = MIN(colW, ceil(stSz.width) + 24), pillH = MAX(30, ceil(stSz.height) + 12);
+        CGFloat heroH = MAX(172.0, MIN(270.0, round(colW * 9.0 / 16.0) + 20.0));
+        CGFloat halfW = floor((colW - gap) * 0.5), halfW2 = colW - gap - halfW;
+        CGFloat playH = [self measureButton:self.launchButton width:colW minHeight:58];
+        CGFloat originalH = [self measureButton:self.originalButton width:colW minHeight:48];
+        CGFloat impH  = MAX([self measureButton:self.importButton width:halfW minHeight:48], [self measureButton:self.dataPakButton width:halfW2 minHeight:48]);
+        CGFloat savH  = MAX([self measureButton:self.exportButton width:halfW minHeight:48], [self measureButton:self.restoreButton width:halfW2 minHeight:48]);
+        CGFloat optH  = MAX([self measureButton:self.dialogueSizeButton width:halfW minHeight:48], [self measureButton:self.fpsButton width:halfW2 minHeight:48]);
+        CGFloat qbH   = [self measureButton:self.quickBarButton width:colW minHeight:48];
+        CGSize gts = [self.guideTitleLabel sizeThatFits:CGSizeMake(colW - 20, CGFLOAT_MAX)];
+        CGSize gbs = [self.guideBodyLabel sizeThatFits:CGSizeMake(colW - 20, CGFLOAT_MAX)];
+        CGFloat helpH = 20.0 + ceil(gts.height) + ceil(gbs.height);
+        CGFloat footH = ceil([self.footLabel sizeThatFits:CGSizeMake(colW, CGFLOAT_MAX)].height);
+
+        CGFloat stackH = headerH + sp + pillH + sp + heroH + sp + playH + sp + originalH + sp + impH + sp + savH + sp + optH + sp + qbH + sp + helpH + sp + footH + (showProg ? 64.0 : 0.0);
+        CGFloat contentH = MAX(H, stackH + 24.0);
+        CGFloat y = (stackH + 24.0 < H) ? round((H - stackH) * 0.5) : 12.0;
+
+        self.headerCard.frame = CGRectMake(colX, y, colW, headerH);
+        self.titleLabel.frame = CGRectMake(12, 9, colW - 24, ceil(ts.height));
+        CGFloat subW = MIN(colW - 24, ceil(ss.width) + 24);
+        self.subtitlePaper.frame = CGRectMake(round((colW - subW) * 0.5), 13 + ceil(ts.height), subW, ceil(ss.height) + 8);
+        self.subtitleLabel.frame = CGRectMake(12, 4, subW - 24, ceil(ss.height));
+        y += headerH + sp;
+
+        self.statusPaper.frame = CGRectMake(colX + round((colW - pillW) * 0.5), y, pillW, pillH);
+        self.statusLabel.frame = CGRectMake(12, 6, pillW - 24, pillH - 12);
+        y += pillH + sp;
+
+        self.hero.frame = CGRectMake(colX, y, colW, heroH); y += heroH + sp;
+        if (showProg) {
+            self.progressBar.frame = CGRectMake(colX, y, colW, 6); y += 14;
+            self.cancelButton.frame = CGRectMake(colX, y, colW, 44); y += 50;
+        }
+        self.launchButton.frame = CGRectMake(colX, y, colW, playH); y += playH + sp;
+        self.originalButton.frame = CGRectMake(colX, y, colW, originalH); y += originalH + sp;
+        self.importButton.frame = CGRectMake(colX, y, halfW, impH);
+        self.dataPakButton.frame = CGRectMake(colX + halfW + gap, y, halfW2, impH); y += impH + sp;
+        self.exportButton.frame = CGRectMake(colX, y, halfW, savH);
+        self.restoreButton.frame = CGRectMake(colX + halfW + gap, y, halfW2, savH); y += savH + sp;
+        self.dialogueSizeButton.frame = CGRectMake(colX, y, halfW, optH);
+        self.fpsButton.frame = CGRectMake(colX + halfW + gap, y, halfW2, optH); y += optH + sp;
+        self.quickBarButton.frame = CGRectMake(colX, y, colW, qbH); y += qbH + sp;
+        self.helpCardView.frame = CGRectMake(colX, y, colW, helpH);
+        self.guideTitleLabel.frame = CGRectMake(10, 8, colW - 20, ceil(gts.height));
+        self.guideBodyLabel.frame = CGRectMake(10, 12 + ceil(gts.height), colW - 20, ceil(gbs.height));
+        y += helpH + sp;
+        self.footLabel.frame = CGRectMake(colX, y, colW, footH);
+
+        self.canvasView.frame = CGRectMake(0, 0, W, contentH);
+        self.scrollView.contentSize = CGSizeMake(W, contentH);
+    }
+}
+
+- (void)updateControls {
+    if (!self.working && !self.playing) {
+        NSError *recErr = nil;
+        if ([GPSaveBackup recoverPendingTransactionAtRoot:self.store.userDataURL
+                                                profileId:self.store.profileId
+                                                    error:&recErr]) {
+            self.pendingRecoveryError = nil;
+        } else {
+            self.pendingRecoveryError = recErr.localizedDescription ?: @"存档事务尚未完成恢复";
+        }
+    }
+    NSURL *active = self.store.activeURL;
+    if (!self.playing) {
+        [self.hero reloadWithActiveFolder:active fallbackTitle:self.store.displayName];
+    }
+    BOOL ready = active != nil;
+    BOOL recoveryBlocked = (self.pendingRecoveryError.length > 0);
+    if (!self.working && !self.playing) {
+        if (recoveryBlocked) {
+            self.statusLabel.text = [NSString stringWithFormat:@"⚠ 存档只读保护中：%@", self.pendingRecoveryError];
+        } else if (self.played) {
+            self.statusLabel.text = @"✓ 本次游戏会话已结束 · 请重新打开应用再次启动（存档仍可直接导出/备份）";
+        } else if (!self.store.entries.count) {
+            self.statusLabel.text = @"◇ 待注入 gp_profile.json 资源 SHA-256 清单";
+        } else if (ready) {
+            self.statusLabel.text = @"✓ 游戏资源已校验 · 可以启动";
+        } else {
+            double gib = (double)(self.store.requiredBytes + 268435456ULL) / 1073741824.0;
+            self.statusLabel.text = [NSString stringWithFormat:@"◇ 等待导入资源 · 需约 %.1f GiB 空间", gib];
+        }
+    }
+    BOOL avail = !self.working && !self.playing && !recoveryBlocked;
+    BOOL scaleSupported = ios_is_dialogue_scale_supported();
+    self.launchButton.enabled = ready && avail && !self.played;
+    BOOL originalReady = [self.store originalReadyAtURL:active verifyDigest:NO];
+    self.originalButton.enabled = self.launchButton.enabled && originalReady;
+    UIButtonConfiguration *originalCfg = self.originalButton.configuration;
+    NSString *original = self.store.originalJaExe;
+    originalCfg.subtitle = !original.length ? @"本作未配置日文入口" : originalReady
+        ? [@"共用已导入的数据 · " stringByAppendingString:original]
+        : [NSString stringWithFormat:@"请导入含 %@ 的完整目录或数据包", original];
+    self.originalButton.configuration = originalCfg;
+    self.importButton.enabled = avail && !self.played;
+    self.dataPakButton.enabled = avail && !self.played;
+    self.exportButton.enabled = avail;
+    self.restoreButton.enabled = avail;
+    self.dialogueSizeButton.enabled = avail && !self.played;
+    self.dialogueSizeButton.alpha = (avail && !self.played) ? (scaleSupported ? 1.0 : 0.72) : 0.48;
+    self.fpsButton.enabled = avail && !self.played;
+    self.quickBarButton.enabled = avail && !self.played;
+
+    UIButtonConfiguration *dlgCfg = self.dialogueSizeButton.configuration;
+    if (scaleSupported) {
+        dlgCfg.title = (self.selectedDialogueSize == 130) ? @"对话字号 · 130% 大号"
+                     : (self.selectedDialogueSize == 115) ? @"对话字号 · 115% 放大" : @"对话字号 · 100% 标准";
+        dlgCfg.subtitle = @"手机推荐 115%~130%";
+    } else {
+        dlgCfg.title = @"对话字号 · 原版固定";
+        dlgCfg.subtitle = @"当前引擎未接入动态字号缩放";
+    }
+    self.dialogueSizeButton.configuration = dlgCfg;
+
+    UIButtonConfiguration *fpsCfg = self.fpsButton.configuration;
+    fpsCfg.title = (self.selectedFps == 30) ? @"帧率 · 30帧省电降温" : @"帧率 · 60帧流畅模式";
+    self.fpsButton.configuration = fpsCfg;
+
+    UIButtonConfiguration *qbCfg = self.quickBarButton.configuration;
+    qbCfg.title = self.selectedIdleHide ? @"右上角快捷栏 · 空闲时隐藏" : self.selectedShowQuickBar ? @"右上角快捷栏 · 显示" : @"右上角快捷栏 · 隐藏";
+    qbCfg.subtitle = self.selectedIdleHide ? @"闲置 5 秒完全隐藏，轻点右上角唤回" : self.selectedShowQuickBar
+        ? @"局内可展开自动/快进/确认/右键/存读档/设置/回标题/退出"
+        : @"纯触控手势沉浸模式（点击可重新开启）";
+    self.quickBarButton.configuration = qbCfg;
+
+    if (self.isViewLoaded) [self.view setNeedsLayout];
+}
+
+- (void)chooseDialogueSize {
+    if (!ios_is_dialogue_scale_supported()) {
+        UIAlertController *info = [UIAlertController alertControllerWithTitle:@"原版固定字号说明"
+            message:@"当前游戏引擎使用原版固定排版字号（未声明 dialogue_font_scale 动态缩放能力），因此不会伪装放大。进入游戏后可通过右上角快捷栏「设置」调整原版文字速度与界面选项。"
+            preferredStyle:UIAlertControllerStyleAlert];
+        [info addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:info animated:YES completion:nil];
+        return;
+    }
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"对话字号设置"
+        message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray<NSNumber *> *choices = @[@100, @115, @130];
+    NSArray<NSString *> *titles = @[@"100% · 原版标准（默认）", @"115% · 适中放大", @"130% · 大号清晰（手机推荐）"];
+    for (NSUInteger i = 0; i < choices.count; i++) {
+        NSInteger pct = choices[i].integerValue;
+        NSString *label = (pct == self.selectedDialogueSize) ? [NSString stringWithFormat:@"✓ %@", titles[i]] : titles[i];
+        [sheet addAction:[UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            self.selectedDialogueSize = pct;
+            [NSUserDefaults.standardUserDefaults setInteger:pct forKey:@"gp_dialogue_size"];
+            [self updateControls];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.dialogueSizeButton;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)chooseFps {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"帧率与老设备优化模式"
+        message:@"30 帧模式自动配合内存缓存分级，可显著降低老设备发热与耗电。"
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSNumber *choice in @[@60, @30]) {
+        NSInteger fps = choice.integerValue;
+        NSString *base = (fps == 30) ? @"30 帧 · 省电降温（老设备/低配推荐）" : @"60 帧 · 流畅模式（默认）";
+        NSString *label = (fps == self.selectedFps) ? [NSString stringWithFormat:@"✓ %@", base] : base;
+        [sheet addAction:[UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            self.selectedFps = fps;
+            [NSUserDefaults.standardUserDefaults setInteger:fps forKey:@"gp_fps_limit"];
+            [self updateControls];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.fpsButton;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)chooseQuickBar {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"右上角快捷栏设置"
+        message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray<NSString *> *labels = @[@"始终显示快捷栏按钮", @"空闲时隐藏（5 秒，点右上角唤回）", @"始终隐藏（仅使用手势）"];
+    NSUInteger current = !self.selectedShowQuickBar ? 2 : self.selectedIdleHide ? 1 : 0;
+    for (NSUInteger index = 0; index < labels.count; index++) {
+        NSString *title = current == index ? [@"✓ " stringByAppendingString:labels[index]] : labels[index];
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            self.selectedShowQuickBar = index != 2;
+            self.selectedIdleHide = index == 1;
+            [NSUserDefaults.standardUserDefaults setBool:self.selectedShowQuickBar forKey:@"gp_show_quick_bar"];
+            [NSUserDefaults.standardUserDefaults setBool:self.selectedIdleHide forKey:@"gp_quick_bar_hide_idle"];
+            [self updateControls];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.quickBarButton;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)openPicker:(GPPickerKind)kind {
+    self.pickerKind = kind;
+    UIDocumentPickerViewController *picker = (kind == GPPickerFolder)
+        ? [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO]
+        : [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeZIP, UTTypeArchive, UTTypeData] asCopy:YES];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)pickFolder { [self openPicker:GPPickerFolder]; }
+- (void)pickDataPak { [self openPicker:GPPickerDataArchive]; }
+
+- (void)pickRestore {
+    UIAlertController *ask = [UIAlertController alertControllerWithTitle:@"从备份恢复存档"
+        message:@"支持安卓 / iOS / PC 版导出的存档 ZIP。" preferredStyle:UIAlertControllerStyleActionSheet];
+    [ask addAction:[UIAlertAction actionWithTitle:@"安全合并：仅恢复空档位（推荐）" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        self.restoreOverwriteMode = NO;
+        [self openPicker:GPPickerSaveRestore];
+    }]];
+    [ask addAction:[UIAlertAction actionWithTitle:@"完整覆盖：替换同名存档" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a) {
+        self.restoreOverwriteMode = YES;
+        [self openPicker:GPPickerSaveRestore];
+    }]];
+    [ask addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    ask.popoverPresentationController.sourceView = self.restoreButton;
+    [self presentViewController:ask animated:YES completion:nil];
+}
+
+- (void)exportSave {
+    if (self.working || self.playing) return;
+    self.working = YES;
+    [self updateControls];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *error = nil;
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSURL *dir = [fm.temporaryDirectory URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+        NSURL *zip = [dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@-saves.zip", self.store.profileId]];
+        NSNumber *count = [fm createDirectoryAtURL:dir withIntermediateDirectories:NO attributes:nil error:&error]
+            ? [GPSaveBackup exportFrom:self.store.userDataURL
+                             profileId:self.store.profileId
+                           saveSubpath:self.store.saveSubpath
+                             saveRoots:self.store.saveRoots
+                         saveRootFiles:self.store.saveRootFiles
+                                    to:zip
+                                 error:&error] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.working = NO;
+            [self updateControls];
+            if (!count) {
+                [fm removeItemAtURL:dir error:NULL];
+                self.statusLabel.text = error.localizedDescription ?: @"尚未找到可导出的存档";
+                return;
+            }
+            self.exportTempDirectory = dir;
+            self.pickerKind = GPPickerSaveExport;
+            UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[zip] asCopy:YES];
+            picker.delegate = self;
+            [self presentViewController:picker animated:YES completion:nil];
+        });
+    });
+}
+
+- (void)cancelImport {
+    atomic_store(&cancelImport, true);
+    self.cancelButton.enabled = NO;
+    self.statusLabel.text = @"正在取消导入…";
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    (void)controller;
+    if (self.exportTempDirectory) {
+        [NSFileManager.defaultManager removeItemAtURL:self.exportTempDirectory error:NULL];
+        self.exportTempDirectory = nil;
+    }
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)controller;
+    if (self.pickerKind == GPPickerSaveExport) {
+        if (self.exportTempDirectory) [NSFileManager.defaultManager removeItemAtURL:self.exportTempDirectory error:NULL];
+        self.exportTempDirectory = nil;
+        self.statusLabel.text = @"✓ 存档备份已导出";
+        return;
+    }
+    NSURL *picked = urls.firstObject;
+    if (!picked) return;
+    if (self.pickerKind == GPPickerSaveRestore) {
+        BOOL scoped = [picked startAccessingSecurityScopedResource];
+        self.working = YES;
+        [self updateControls];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *err = nil;
+            NSString *msg = [GPSaveBackup importFrom:picked
+                                                into:self.store.userDataURL
+                                           profileId:self.store.profileId
+                                         saveSubpath:self.store.saveSubpath
+                                           saveRoots:self.store.saveRoots
+                                       saveRootFiles:self.store.saveRootFiles
+                                           overwrite:self.restoreOverwriteMode
+                                               error:&err];
+            if (scoped) [picked stopAccessingSecurityScopedResource];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.working = NO;
+                self.statusLabel.text = msg ?: (err.localizedDescription ?: @"恢复失败");
+                [self updateControls];
+            });
+        });
+        return;
+    }
+    BOOL archive = (self.pickerKind == GPPickerDataArchive);
+    BOOL scoped = [picked startAccessingSecurityScopedResource];
+    self.working = YES;
+    self.resourceOperation = YES;
+    atomic_store(&cancelImport, false);
+    self.progressBar.progress = 0;
+    self.cancelButton.enabled = YES;
+    [self updateControls];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        BOOL (^cancelled)(void) = ^BOOL{ return atomic_load(&cancelImport); };
+        void (^progress)(NSString *, double) = ^(NSString *name, double fraction) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.statusLabel.text = [NSString stringWithFormat:@"正在校验导入：%@ (%.0f%%)", name, fraction * 100.0];
+                self.progressBar.progress = (float)fraction;
+            });
+        };
+        NSURL *ready = archive
+            ? [self.store importZip:picked cancelled:cancelled progress:progress error:&err]
+            : [self.store importFolder:picked cancelled:cancelled progress:progress error:&err];
+        if (scoped) [picked stopAccessingSecurityScopedResource];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.working = NO;
+            self.resourceOperation = NO;
+            if (!ready) self.statusLabel.text = err.localizedDescription ?: @"导入未完成";
+            [self updateControls];
+        });
+    });
+}
+
+- (void)play {
+    [self playEntry:self.store.entryExe inFolder:self.store.activeURL];
+}
+
+- (void)playOriginal {
+    NSURL *folder = self.store.activeURL;
+    if (!folder || self.played || self.working || self.pendingRecoveryError.length) return;
+    self.working = YES;
+    [self updateControls];
+    self.statusLabel.text = @"正在校验原版日文程序…";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL verified = [self.store originalReadyAtURL:folder verifyDigest:YES];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.working = NO;
+            [self updateControls];
+            if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+            if (!verified || ![folder isEqual:self.store.activeURL]) {
+                self.statusLabel.text = @"日文程序校验失败，请重新导入完整游戏数据";
+                return;
+            }
+            [self playEntry:self.store.originalJaExe inFolder:folder];
+        });
+    });
+}
+
+- (void)playEntry:(NSString *)entry inFolder:(NSURL *)folder {
+    if (!entry.length || !folder || self.played || self.working) return;
+    NSError *recErr = nil;
+    if (![GPSaveBackup recoverPendingTransactionAtRoot:self.store.userDataURL
+                                             profileId:self.store.profileId
+                                                 error:&recErr]) {
+        self.pendingRecoveryError = recErr.localizedDescription ?: @"存档事务尚未完成恢复";
+        [self updateControls];
+        return;
+    }
+    self.pendingRecoveryError = nil;
+    self.played = YES;
+    self.playing = YES;
+    g_iosShowQuickBar = self.selectedShowQuickBar;
+    g_iosIdleHide = g_iosShowQuickBar && self.selectedIdleHide;
+    [self.hero evictCachedArt];
+    [self updateControls];
+    self.statusLabel.text = @"正在启动游戏…";
+    [NSTimer scheduledTimerWithTimeInterval:0.005 repeats:NO block:^(__unused NSTimer *timer) {
+        @autoreleasepool {
+            ios_apply_generated_ux_defaults();
+            const char *ud = self.store.userDataURL.fileSystemRepresentation;
+            if (chdir(folder.fileSystemRepresentation) != 0) {
+                self.played = NO;
+                self.playing = NO;
+                self.statusLabel.text = @"无法进入资源目录";
+                [self updateControls];
+                return;
+            }
+            setenv("GP_USER_DATA_DIR", ud, 1);
+            setenv("AP_USER_DATA_DIR", ud, 1);
+
+            char buf[32];
+            int pct = ios_is_dialogue_scale_supported() ? (int)self.selectedDialogueSize : 100;
+            if (ap_set_dialogue_size) {
+                snprintf(buf, sizeof buf, "%d", pct);
+                ap_set_dialogue_size(buf);
+            } else if (hle_is_dialogue_scale_supported()) {
+                (void)hle_apply_dialogue_size_pct(pct);
+            }
+            hle_present_set_fps_limit((int)self.selectedFps);
+
+            int cacheMb = recommendedIOSCacheMb();
+            snprintf(buf, sizeof buf, "%d", cacheMb);
+            setenv("HLE_LARGE_CACHE_MB", buf, 1);
+            hle_mem_set_cache_policy(24, (uint32_t)cacheMb * 1024u * 1024u, 32u * 1024u * 1024u);
+
+            SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+            SDL_SetHint(SDL_HINT_RENDER_DRIVER, "metal");
+            SDL_SetHint(SDL_HINT_RENDER_VSYNC, "1");
+            SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+            SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+            SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");
+
+            const char *exe = entry.UTF8String;
+            char *argv[] = { "galport-ios", (char *)exe, NULL };
+            SDL_iPhoneSetEventPump(SDL_TRUE);
+            int rc = ap_game_main(2, argv);
+            SDL_iPhoneSetEventPump(SDL_FALSE);
+
+            self.playing = NO;
+            launcherWindow.hidden = NO;
+            [launcherWindow makeKeyAndVisible];
+            [self updateControls];
+            if (rc != 0) self.statusLabel.text = [NSString stringWithFormat:@"引擎退出 (%d)", rc];
+        }
+    }];
+}
+@end
+
+static int launch_ios(int argc, char **argv) {
+    (void)argc; (void)argv;
+    @autoreleasepool {
+        UIWindowScene *targetScene = nil;
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if ([scene isKindOfClass:UIWindowScene.class]) {
+                UIWindowScene *ws = (UIWindowScene *)scene;
+                if (!targetScene || ws.activationState == UISceneActivationStateForegroundActive) targetScene = ws;
+            }
+        }
+        launcherWindow = targetScene ? [[UIWindow alloc] initWithWindowScene:targetScene]
+                                     : [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+        GPLauncher *root = [GPLauncher new];
+        launcherWindow.rootViewController = root;
+        [launcherWindow makeKeyAndVisible];
+        [root loadViewIfNeeded];
+    }
+    return 0;
+}
+
+#undef main
+int main(int argc, char **argv) {
+    return SDL_UIKitRunApp(argc, argv, launch_ios);
+}

@@ -1,0 +1,74 @@
+cmake_minimum_required(VERSION 3.22)
+project(__PROJECT_SLUG___android C)
+
+set(CMAKE_C_STANDARD 11)
+get_filename_component(GP_PROJECT_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../../../.." ABSOLUTE)
+set(GP_RUNTIME_DIR "${GP_PROJECT_ROOT}/src/__PROJECT_SLUG___runtime")
+set(GP_HLE_DIR "${GP_PROJECT_ROOT}/tools/pcrecomp/runtime/win32hle")
+set(GP_RECOMP_DIR "${GP_PROJECT_ROOT}/tools/pcrecomp/runtime/recomp32")
+
+include("${GP_PROJECT_ROOT}/config/android_iconv_check.cmake" OPTIONAL)
+
+file(GLOB GP_HLE_SRCS "${GP_HLE_DIR}/*.c")
+list(FILTER GP_HLE_SRCS EXCLUDE REGEX "_selftest\\.c$")
+
+set(GP_ENTRY_SRCS
+    "${GP_PROJECT_ROOT}/ports/android/android_entry.c"
+    "${GP_RUNTIME_DIR}/games/gp_game_config.c"
+    "${GP_RUNTIME_DIR}/gp_native_overrides.c"
+    "${GP_RUNTIME_DIR}/gp_coverage.c"
+    "${GP_RUNTIME_DIR}/gp_crash_journal.c"
+    "${GP_RUNTIME_DIR}/ehrt/eh_portable.c"
+    ${GP_HLE_SRCS}
+)
+
+if(EXISTS "${GP_PROJECT_ROOT}/src/__PROJECT_SLUG___android_adapter.c")
+    list(APPEND GP_ENTRY_SRCS "${GP_PROJECT_ROOT}/src/__PROJECT_SLUG___android_adapter.c")
+endif()
+
+add_library(main SHARED ${GP_ENTRY_SRCS})
+
+target_include_directories(main PRIVATE
+    "${GP_PROJECT_ROOT}/config"
+    "${GP_RUNTIME_DIR}"
+    "${GP_RUNTIME_DIR}/ehrt"
+    "${GP_HLE_DIR}"
+    "${GP_RECOMP_DIR}"
+)
+
+target_compile_options(main PRIVATE -fno-strict-aliasing -DRECOMP_UNALIGNED_SAFE)
+# Android 15+ 16 KiB page congruence requirement (PIT-064)
+target_link_options(main PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384")
+
+find_library(ANDROID_LIB android)
+find_library(LOG_LIB log)
+find_library(GLESV2_LIB GLESv2)
+find_library(EGL_LIB EGL)
+
+target_link_libraries(main PRIVATE
+    ${ANDROID_LIB}
+    ${LOG_LIB}
+    ${GLESV2_LIB}
+    ${EGL_LIB}
+    m
+    dl
+)
+
+if(TARGET SDL2::SDL2)
+    target_link_libraries(main PRIVATE SDL2::SDL2)
+elseif(DEFINED SDL2_LIBRARY)
+    target_include_directories(main PRIVATE ${SDL2_INCLUDE_DIR})
+    target_link_libraries(main PRIVATE ${SDL2_LIBRARY})
+endif()
+
+if(TARGET SDL2_ttf::SDL2_ttf)
+    target_link_libraries(main PRIVATE SDL2_ttf::SDL2_ttf)
+elseif(DEFINED SDL2_TTF_LIBRARY)
+    target_include_directories(main PRIVATE ${SDL2_TTF_INCLUDE_DIR})
+    target_link_libraries(main PRIVATE ${SDL2_TTF_LIBRARY})
+endif()
+
+if(DEFINED ICONV_LIBRARY)
+    target_include_directories(main PRIVATE ${ICONV_INCLUDE_DIR})
+    target_link_libraries(main PRIVATE ${ICONV_LIBRARY})
+endif()

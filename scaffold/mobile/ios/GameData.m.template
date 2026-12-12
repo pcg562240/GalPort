@@ -1,0 +1,499 @@
+#import "GameData.h"
+#import "Archive.h"
+#import <CommonCrypto/CommonDigest.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+
+static NSError *GPError(NSString *message) {
+    return [NSError errorWithDomain:@"org.galport.ios.import" code:1
+                           userInfo:@{NSLocalizedDescriptionKey:message}];
+}
+
+static NSString *const kDocumentsGuideName = @"导入说明-请将数据包放入此文件夹.txt";
+static NSString *nfcLower(NSString *s) {
+    return s.precomposedStringWithCanonicalMapping.lowercaseString;
+}
+
+static NSString *cleanRelDir(NSString *raw) {
+    NSString *s = [[(raw ?: @"Save") stringByReplacingOccurrencesOfString:@"\\" withString:@"/"]
+        stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/ "]].precomposedStringWithCanonicalMapping;
+    return s.length ? s : @"Save";
+}
+
+static NSString *finishSHA256(CC_SHA256_CTX *sha) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, sha);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+    for (NSUInteger i = 0; i < sizeof digest; i++) [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+
+@implementation GPGameData {
+    NSDictionary *_profile;
+}
+
+- (NSDictionary *)profile {
+    if (!_profile) {
+        NSURL *url = [NSBundle.mainBundle URLForResource:@"gp_profile" withExtension:@"json"];
+        NSData *data = url ? [NSData dataWithContentsOfURL:url] : nil;
+        if (data) _profile = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    }
+    return _profile ?: @{};
+}
+
+- (NSString *)profileId { return self.profile[@"profile_id"] ?: @"__GAME_ID__"; }
+- (NSString *)displayName { return self.profile[@"title"] ?: @"__DISPLAY_TITLE__"; }
+- (NSString *)entryExe { return [self.profile[@"entry_exe"] precomposedStringWithCanonicalMapping] ?: @"__EXE_NAME__"; }
+- (NSString *)originalJaExe {
+    id name = self.profile[@"original_ja_exe"];
+    return [name isKindOfClass:NSString.class] ? [name precomposedStringWithCanonicalMapping] : @"";
+}
+
+- (BOOL)originalReadyAtURL:(NSURL *)folder verifyDigest:(BOOL)verify {
+    NSString *name = self.originalJaExe;
+    if (!folder || name.length <= 4 || ![name.lowercaseString hasSuffix:@".exe"] ||
+        [name rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:"]].location != NSNotFound ||
+        [name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound ||
+        [nfcLower(name) isEqualToString:nfcLower(self.entryExe)]) return NO;
+    NSDictionary *item = nil;
+    for (NSDictionary *row in self.entries) {
+        if ([nfcLower(row[@"name"]) isEqualToString:nfcLower(name)]) {
+            if (item || ![[row[@"name"] precomposedStringWithCanonicalMapping] isEqualToString:name]) return NO;
+            item = row;
+        }
+    }
+    NSURL *url = [folder URLByAppendingPathComponent:name];
+    uint64_t bytes = 0;
+    if (!item || !GPRegularFile(url, &bytes) || !bytes || bytes != [item[@"bytes"] unsignedLongLongValue]) return NO;
+    if (!verify) return YES;
+    int fd = open(url.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return NO;
+    CC_SHA256_CTX sha;
+    CC_SHA256_Init(&sha);
+    unsigned char buf[32768];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof buf)) != 0) {
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) break;
+        CC_SHA256_Update(&sha, buf, (CC_LONG)n);
+    }
+    close(fd);
+    return n == 0 && [finishSHA256(&sha) isEqualToString:[item[@"sha256"] lowercaseString]];
+}
+
+- (NSString *)saveSubpath { return cleanRelDir(self.profile[@"save_subpath"] ?: @"__SAVE_SUBPATH__"); }
+- (NSString *)archiveEncoding { return self.profile[@"archive_encoding"] ?: @"auto"; }
+- (NSString *)recommendedPackName { return [NSString stringWithFormat:@"%@-data.pak", self.profileId]; }
+- (NSArray *)entries { return [self.profile[@"files"] isKindOfClass:NSArray.class] ? self.profile[@"files"] : @[]; }
+
+- (NSArray<NSString *> *)saveRoots {
+    NSMutableOrderedSet<NSString *> *roots = [NSMutableOrderedSet orderedSetWithObject:self.saveSubpath];
+    if ([self.profile[@"save_roots"] isKindOfClass:NSArray.class]) {
+        for (id r in self.profile[@"save_roots"]) {
+            if ([r isKindOfClass:NSString.class]) [roots addObject:cleanRelDir(r)];
+        }
+    } else {
+        [roots addObjectsFromArray:@[@"Save", @"save", @"savedata", @"overlay"]];
+    }
+    return roots.array;
+}
+
+- (NSSet<NSString *> *)saveRootFiles {
+    NSMutableSet<NSString *> *set = [NSMutableSet set];
+    for (NSString *k in @[@"save_root_files", @"config_files"]) {
+        if ([self.profile[k] isKindOfClass:NSArray.class]) {
+            for (id f in self.profile[k]) {
+                if ([f isKindOfClass:NSString.class] && ![f containsString:@"/"] && ![f containsString:@"\\"]) {
+                    [set addObject:[f precomposedStringWithCanonicalMapping]];
+                }
+            }
+        }
+    }
+    return [set copy];
+}
+
+- (uint64_t)requiredBytes {
+    uint64_t total = 0;
+    for (NSDictionary *row in self.entries) {
+        if (!row[@"required"] || [row[@"required"] boolValue]) {
+            total += [row[@"bytes"] unsignedLongLongValue];
+        }
+    }
+    return total;
+}
+
+- (NSURL *)rootURL {
+    NSURL *base = [[NSFileManager defaultManager] URLsForDirectory:NSApplicationSupportDirectory
+                                                         inDomains:NSUserDomainMask].firstObject;
+    return [base URLByAppendingPathComponent:self.profileId isDirectory:YES];
+}
+
+- (NSURL *)userDataURL { return [[self rootURL] URLByAppendingPathComponent:@"UserData" isDirectory:YES]; }
+- (NSURL *)documentsURL {
+    return [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+}
+
+- (uint64_t)availableDiskBytes {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *root = self.rootURL;
+    [fm createDirectoryAtURL:root withIntermediateDirectories:YES attributes:nil error:NULL];
+    struct statvfs vfs;
+    if (root.fileSystemRepresentation && statvfs(root.fileSystemRepresentation, &vfs) == 0) {
+        return (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
+    }
+    return UINT64_MAX;
+}
+
+- (BOOL)clearInstalledGameData:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *root = self.rootURL;
+    [fm removeItemAtURL:[root URLByAppendingPathComponent:@"active"] error:NULL];
+    NSURL *games = [root URLByAppendingPathComponent:@"Games" isDirectory:YES];
+    return ![fm fileExistsAtPath:games.path] || [fm removeItemAtURL:games error:error];
+}
+
+- (void)ensureDocumentsGuide {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *docs = self.documentsURL;
+    if (!docs) return;
+    [fm createDirectoryAtURL:docs withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSURL *guide = [docs URLByAppendingPathComponent:kDocumentsGuideName isDirectory:NO];
+    if (![fm fileExistsAtPath:guide.path]) {
+        NSString *text = [NSString stringWithFormat:
+            @"【%@ 离线数据包 / 游戏目录导入说明】\n\n"
+            @"1. 在系统「文件」App 中，将加密离线包 %@（或 ZIP64 / 含 %@ 的解压目录）放入：\n"
+            @"   「浏览 → 我的 iPhone/iPad → %@」\n"
+            @"2. 打开应用点击「导入离线数据包」或「导入游戏文件夹」，SHA-256 校验通过后即可启动。\n"
+            @"3. 导入完成后可删除原压缩包释放空间（存档独立保存在 UserData，支持跨端事务导出/恢复）。\n",
+            self.displayName, self.recommendedPackName, self.entryExe, self.displayName];
+        [text writeToURL:guide atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    }
+}
+
+- (NSArray<NSURL *> *)scanDocumentsFilesMatching:(BOOL (^)(NSString *lowerName, NSURL *url))predicate {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *docs = self.documentsURL;
+    if (!docs) return @[];
+    NSMutableArray<NSURL *> *found = [NSMutableArray array];
+    NSArray<NSURL *> *top = [fm contentsOfDirectoryAtURL:docs
+                              includingPropertiesForKeys:@[NSURLIsDirectoryKey, NSURLIsRegularFileKey]
+                                                 options:NSDirectoryEnumerationSkipsHiddenFiles error:NULL];
+    for (NSURL *item in top) {
+        NSString *name = item.lastPathComponent.precomposedStringWithCanonicalMapping;
+        if ([name isEqualToString:kDocumentsGuideName]) continue;
+        NSNumber *isDir = nil;
+        [item getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:NULL];
+        if (isDir.boolValue) {
+            NSArray<NSURL *> *sub = [fm contentsOfDirectoryAtURL:item
+                                      includingPropertiesForKeys:@[NSURLIsRegularFileKey]
+                                                         options:NSDirectoryEnumerationSkipsHiddenFiles error:NULL];
+            for (NSURL *subItem in sub) {
+                if (GPRegularFile(subItem, NULL) && predicate(nfcLower(subItem.lastPathComponent), subItem))
+                    [found addObject:subItem];
+            }
+        } else if (GPRegularFile(item, NULL) && predicate(name.lowercaseString, item)) {
+            [found addObject:item];
+        }
+    }
+    return found;
+}
+
+- (NSArray<NSURL *> *)candidateDataArchivesInDocuments {
+    NSString *rec = self.recommendedPackName.lowercaseString;
+    NSArray<NSURL *> *packs = [self scanDocumentsFilesMatching:^BOOL(NSString *lower, NSURL *url) {
+        uint64_t sz = 0;
+        if (!GPRegularFile(url, &sz) || sz < 1024) return NO;
+        if ([lower containsString:@"save"] && sz < 128u * 1024u * 1024u) return NO;
+        if ([lower hasSuffix:@".pak"] || [lower hasSuffix:@".zip"]) return YES;
+        return GPFileHasEncryptedPackHeader(url);
+    }];
+    return [packs sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+        NSString *al = a.lastPathComponent.lowercaseString, *bl = b.lastPathComponent.lowercaseString;
+        int ar = [al isEqualToString:rec] ? 0 : ([al hasSuffix:@".pak"] ? 1 : 2);
+        int br = [bl isEqualToString:rec] ? 0 : ([bl hasSuffix:@".pak"] ? 1 : 2);
+        return ar != br ? (ar < br ? NSOrderedAscending : NSOrderedDescending)
+                        : [a.lastPathComponent localizedStandardCompare:b.lastPathComponent];
+    }];
+}
+
+- (NSArray<NSURL *> *)unsupportedArchivesInDocuments {
+    return [self scanDocumentsFilesMatching:^BOOL(NSString *lower, __unused NSURL *url) {
+        return [lower hasSuffix:@".rar"] || [lower hasSuffix:@".7z"] || [lower hasSuffix:@".001"];
+    }];
+}
+
+- (BOOL)directoryContainsGameExe:(NSURL *)dir {
+    NSArray<NSURL *> *items = [NSFileManager.defaultManager contentsOfDirectoryAtURL:dir
+                                                          includingPropertiesForKeys:nil
+                                                                             options:NSDirectoryEnumerationSkipsHiddenFiles error:NULL];
+    NSString *want = nfcLower(self.entryExe);
+    for (NSURL *u in items) {
+        if ([nfcLower(u.lastPathComponent) isEqualToString:want] && GPRegularFile(u, NULL)) return YES;
+    }
+    return NO;
+}
+
+- (NSArray<NSURL *> *)candidateFoldersInDocuments {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *docs = self.documentsURL;
+    if (!docs) return @[];
+    NSMutableArray<NSURL *> *folders = [NSMutableArray array];
+    if ([self directoryContainsGameExe:docs]) [folders addObject:docs];
+    NSArray<NSURL *> *top = [fm contentsOfDirectoryAtURL:docs
+                              includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                                                 options:NSDirectoryEnumerationSkipsHiddenFiles error:NULL];
+    for (NSURL *item in top) {
+        if ([item.lastPathComponent.lowercaseString isEqualToString:@"inbox"]) continue;
+        NSNumber *isDir = nil;
+        [item getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:NULL];
+        if (!isDir.boolValue) continue;
+        if ([self directoryContainsGameExe:item]) { [folders addObject:item]; continue; }
+        NSArray<NSURL *> *sub = [fm contentsOfDirectoryAtURL:item
+                                  includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                                                     options:NSDirectoryEnumerationSkipsHiddenFiles error:NULL];
+        for (NSURL *subDir in sub) {
+            NSNumber *subIsDir = nil;
+            [subDir getResourceValue:&subIsDir forKey:NSURLIsDirectoryKey error:NULL];
+            if (subIsDir.boolValue && [self directoryContainsGameExe:subDir]) [folders addObject:subDir];
+        }
+    }
+    return folders;
+}
+
+- (NSURL *)activeURL {
+    NSArray *entries = self.entries;
+    if (!entries.count) return nil;
+    NSURL *root = self.rootURL;
+    NSString *name = [NSString stringWithContentsOfURL:[root URLByAppendingPathComponent:@"active"]
+                                             encoding:NSUTF8StringEncoding error:NULL];
+    if (!name || ![[NSUUID alloc] initWithUUIDString:name]) return nil;
+    NSURL *folder = [[root URLByAppendingPathComponent:@"Games" isDirectory:YES]
+                          URLByAppendingPathComponent:name isDirectory:YES];
+    for (NSDictionary *row in entries) {
+        if (row[@"required"] && ![row[@"required"] boolValue]) continue;
+        NSURL *file = [folder URLByAppendingPathComponent:[row[@"name"] precomposedStringWithCanonicalMapping]];
+        struct stat st;
+        if (lstat(file.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode) ||
+            (uint64_t)st.st_size != [row[@"bytes"] unsignedLongLongValue]) return nil;
+    }
+    return folder;
+}
+
+typedef BOOL (^GPCopyResource)(NSString *name, uint64_t expected, GPZipSink sink, NSError **error);
+
+- (NSURL *)install:(NSArray<NSDictionary *> *)selected
+              copy:(GPCopyResource)copy
+         cancelled:(BOOL (^)(void))cancelled
+          progress:(void (^)(NSString *, double))progress error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *root = self.rootURL;
+    NSURL *games = [root URLByAppendingPathComponent:@"Games" isDirectory:YES];
+    if (![fm createDirectoryAtURL:games withIntermediateDirectories:YES attributes:nil error:error]) return nil;
+    [games setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:NULL];
+    NSURL *previous = self.activeURL;
+    NSURL *stage = [games URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+    uint64_t total = 0;
+    __block uint64_t done = 0;
+    for (NSDictionary *row in selected) total += [row[@"bytes"] unsignedLongLongValue];
+    if (!total) { if (error) *error = GPError(@"资源清单为空或不完整。"); return nil; }
+    uint64_t realFree = [self availableDiskBytes];
+    uint64_t needed = total + 64u * 1024u * 1024u;
+    if (realFree != UINT64_MAX && realFree < needed) {
+        if (error) *error = GPError([NSString stringWithFormat:@"设备剩余空间不足（需约 %.2f GiB，当前空闲 %.2f GiB）。",
+            (double)needed / 1073741824.0, (double)realFree / 1073741824.0]);
+        return nil;
+    }
+    if (![fm createDirectoryAtURL:stage withIntermediateDirectories:NO attributes:nil error:error]) return nil;
+    BOOL published = NO;
+    @try {
+        for (NSDictionary *row in selected) {
+            if (cancelled()) { if (error) *error = GPError(@"已取消导入。"); return nil; }
+            NSString *name = [row[@"name"] precomposedStringWithCanonicalMapping];
+            uint64_t expected = [row[@"bytes"] unsignedLongLongValue];
+            progress(name, (double)done / total);
+            NSURL *target = [stage URLByAppendingPathComponent:name];
+            if (![fm createDirectoryAtURL:[target URLByDeletingLastPathComponent]
+              withIntermediateDirectories:YES attributes:nil error:error]) return nil;
+            FILE *out = fopen(target.fileSystemRepresentation, "wb");
+            if (!out) { if (error) *error = GPError([NSString stringWithFormat:@"无法创建文件：%@", name]); return nil; }
+            __block CC_SHA256_CTX sha;
+            CC_SHA256_Init(&sha);
+            __block uint64_t count = 0;
+            BOOL ok = copy(name, expected, ^BOOL(const void *bytes, NSUInteger n) {
+                if (cancelled() || n > expected - count || fwrite(bytes, 1, n, out) != n) return NO;
+                CC_SHA256_Update(&sha, bytes, (CC_LONG)n);
+                count += n;
+                if ((count & ((16u * 1024u * 1024u) - 1)) < (uint64_t)n)
+                    progress(name, (double)(done + count) / total);
+                return YES;
+            }, error);
+            if (ok && (fflush(out) != 0 || fsync(fileno(out)) != 0)) ok = NO;
+            if (fclose(out) != 0) ok = NO;
+            NSString *hex = finishSHA256(&sha);
+            if (!ok || count != expected || ![hex isEqualToString:[row[@"sha256"] lowercaseString]] || cancelled()) {
+                if (error && !*error) *error = GPError(cancelled() ? @"已取消导入。" :
+                    [NSString stringWithFormat:@"SHA-256 校验失败：%@", name]);
+                return nil;
+            }
+            done += count;
+        }
+        if (![stage.lastPathComponent writeToURL:[root URLByAppendingPathComponent:@"active"]
+                                      atomically:YES encoding:NSUTF8StringEncoding error:error]) return nil;
+        published = YES;
+        if (previous) [fm removeItemAtURL:previous error:NULL];
+        return stage;
+    } @finally {
+        if (!published) [fm removeItemAtURL:stage error:NULL];
+    }
+}
+
+static void indexFolderRecursive(NSFileManager *fm, NSURL *dir, NSString *prefix,
+                                 NSSet<NSString *> *wantedDirs, NSMutableDictionary *byRelPath, int depth) {
+    if (depth > 5) return;
+    NSArray<NSURL *> *items = [fm contentsOfDirectoryAtURL:dir
+                                includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                                                   options:NSDirectoryEnumerationSkipsHiddenFiles error:NULL];
+    for (NSURL *item in items) {
+        NSNumber *isDir = nil;
+        [item getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:NULL];
+        NSString *name = item.lastPathComponent.precomposedStringWithCanonicalMapping;
+        NSString *rel = prefix.length ? [NSString stringWithFormat:@"%@/%@", prefix, name] : name;
+        if (isDir.boolValue) {
+            if ([wantedDirs containsObject:rel.lowercaseString]) {
+                indexFolderRecursive(fm, item, rel, wantedDirs, byRelPath, depth + 1);
+            }
+            continue;
+        }
+        NSString *key = rel.lowercaseString;
+        byRelPath[key] = byRelPath[key] ? NSNull.null : item;
+    }
+}
+
+- (NSURL *)importFolder:(NSURL *)source cancelled:(BOOL (^)(void))cancelled
+               progress:(void (^)(NSString *, double))progress error:(NSError **)error {
+    NSArray *rows = self.entries;
+    if (!rows.count) { if (error) *error = GPError(@"尚未配置 gp_profile.json 资源 SHA-256 清单。"); return nil; }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray *topFiles = [fm contentsOfDirectoryAtURL:source
+                          includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                                             options:NSDirectoryEnumerationSkipsHiddenFiles error:error];
+    if (!topFiles) return nil;
+    NSURL *effectiveRoot = source;
+    if (![self directoryContainsGameExe:effectiveRoot]) {
+        for (NSURL *item in topFiles) {
+            NSNumber *isDir = nil;
+            [item getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:NULL];
+            if (isDir.boolValue && [self directoryContainsGameExe:item]) { effectiveRoot = item; break; }
+        }
+    }
+    NSMutableSet<NSString *> *wantedDirs = [NSMutableSet set];
+    for (NSDictionary *row in rows) {
+        NSString *p = [[row[@"name"] stringByReplacingOccurrencesOfString:@"\\" withString:@"/"] lowercaseString];
+        NSRange r = [p rangeOfString:@"/"];
+        while (r.location != NSNotFound) {
+            [wantedDirs addObject:[p substringToIndex:r.location]];
+            r = [p rangeOfString:@"/" options:0 range:NSMakeRange(r.location + 1, p.length - r.location - 1)];
+        }
+    }
+    NSMutableDictionary *byName = [NSMutableDictionary dictionary];
+    indexFolderRecursive(fm, effectiveRoot, @"", wantedDirs, byName, 0);
+
+    NSMutableArray *selected = [NSMutableArray array];
+    for (NSDictionary *row in rows) {
+        NSString *name = [row[@"name"] precomposedStringWithCanonicalMapping];
+        id found = byName[name.lowercaseString];
+        BOOL req = row[@"required"] ? [row[@"required"] boolValue] : YES;
+        if (!found && !req) continue;
+        if (!found || found == NSNull.null) {
+            if (error) *error = GPError([NSString stringWithFormat:@"缺少文件：%@（请选择包含 %@ 的完整目录）", name, self.entryExe]);
+            return nil;
+        }
+        [selected addObject:row];
+    }
+    return [self install:selected copy:^BOOL(NSString *name, uint64_t expected, GPZipSink sink, NSError **err) {
+        NSURL *url = byName[nfcLower(name)];
+        int fd = open(url.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
+        struct stat st;
+        if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || (uint64_t)st.st_size != expected) {
+            if (fd >= 0) close(fd);
+            if (err) *err = GPError([NSString stringWithFormat:@"文件大小不匹配：%@", name]);
+            return NO;
+        }
+        NSMutableData *buffer = [NSMutableData dataWithLength:256 * 1024];
+        BOOL ok = YES;
+        ssize_t n;
+        while ((n = read(fd, buffer.mutableBytes, buffer.length)) != 0) {
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 || !sink(buffer.bytes, (NSUInteger)n)) { ok = NO; break; }
+        }
+        close(fd);
+        return ok;
+    } cancelled:cancelled progress:progress error:error];
+}
+
+- (NSURL *)importZip:(NSURL *)url cancelled:(BOOL (^)(void))cancelled
+            progress:(void (^)(NSString *, double))progress error:(NSError **)error {
+    NSArray *rows = self.entries;
+    if (!rows.count) { if (error) *error = GPError(@"尚未配置 gp_profile.json 资源 SHA-256 清单。"); return nil; }
+    NSMutableSet<NSString *> *expectedRelLower = [NSMutableSet set];
+    for (NSDictionary *row in rows) {
+        if (!row[@"required"] || [row[@"required"] boolValue]) {
+            [expectedRelLower addObject:nfcLower(row[@"name"])];
+        }
+    }
+
+    GPArchive *zip = [[GPArchive alloc] initWithURL:url
+                                         maxEntries:4096
+                                    expectedTargets:expectedRelLower
+                                    explicitCharset:self.archiveEncoding
+                                              error:error];
+    if (!zip) return nil;
+    if (zip.entries[@"gp-save-manifest.json"] || zip.entries[@"gp-save-backup.txt"]) {
+        if (error) *error = GPError(@"所选文件是存档备份 ZIP，请点击「从备份恢复存档」导入。");
+        return nil;
+    }
+
+    NSMutableSet<NSString *> *allTargetsLower = [NSMutableSet set];
+    for (NSDictionary *row in rows) [allTargetsLower addObject:nfcLower(row[@"name"])];
+
+    NSMutableDictionary<NSString *, NSString *> *entryByRelLower = [NSMutableDictionary dictionary];
+    for (NSString *entryPath in zip.entries) {
+        NSString *norm = entryPath;
+        if ([norm hasPrefix:@"__MACOSX/"] || [norm hasSuffix:@"/.DS_Store"] || [norm isEqualToString:@"manifest.json"]) continue;
+        if ([norm hasPrefix:@"game/"]) norm = [norm substringFromIndex:5];
+        NSString *cand = norm.lowercaseString;
+        if (![allTargetsLower containsObject:cand]) {
+            NSRange slash = [norm rangeOfString:@"/"];
+            if (slash.location != NSNotFound && slash.location + 1 < norm.length) {
+                NSString *stripped = [norm substringFromIndex:slash.location + 1].lowercaseString;
+                if ([allTargetsLower containsObject:stripped]) cand = stripped;
+            }
+        }
+        if ([allTargetsLower containsObject:cand]) {
+            if (entryByRelLower[cand]) {
+                if (error) *error = GPError([NSString stringWithFormat:@"ZIP 数据包存在别名映射冲突的目标文件：%@", cand]);
+                return nil;
+            }
+            entryByRelLower[cand] = entryPath;
+        }
+    }
+    NSMutableArray *selected = [NSMutableArray array];
+    for (NSDictionary *row in rows) {
+        NSString *name = [row[@"name"] precomposedStringWithCanonicalMapping];
+        NSString *mapped = entryByRelLower[name.lowercaseString];
+        BOOL req = row[@"required"] ? [row[@"required"] boolValue] : YES;
+        if (!mapped && !req) continue;
+        if (!mapped || ![row[@"bytes"] isEqual:zip.entries[mapped]]) {
+            if (error) *error = GPError([NSString stringWithFormat:@"离线数据包缺少文件或大小不匹配：%@", name]);
+            return nil;
+        }
+        [selected addObject:row];
+    }
+    return [self install:selected copy:^BOOL(NSString *name, uint64_t expected, GPZipSink sink, NSError **err) {
+        return [zip read:entryByRelLower[nfcLower(name)] limit:expected sink:sink error:err];
+    } cancelled:cancelled progress:progress error:error];
+}
+@end

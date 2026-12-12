@@ -1,0 +1,17 @@
+{
+  "files": [
+    "src/__PROJECT_SLUG___runtime/gp_coverage.c",
+    "src/__PROJECT_SLUG___runtime/gp_native_overrides.c",
+    "src/__PROJECT_SLUG___runtime/gp_crash_journal.c"
+  ],
+  "forbidden_patterns": [
+    {
+      "label": "hardcoded title/exe literal",
+      "regex": "__EXE_REGEX__"
+    },
+    {
+      "label": "title-specific conditional macro",
+      "regex": "\\bTARGET_FD\\b|\\bGAME_IS_FD\\b"
+    }
+  ]
+}

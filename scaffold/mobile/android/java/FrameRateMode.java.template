@@ -1,0 +1,64 @@
+package __ANDROID_PACKAGE__;
+
+import android.app.ActivityManager;
+import android.content.Context;
+import android.content.SharedPreferences;
+
+/**
+ * Launcher frame-rate preference (60 FPS smooth vs 30 FPS power-saver / older-device cooling).
+ * Automatically recommends & defaults to 30 FPS on older / <= 4 GiB RAM devices on first launch,
+ * while remaining 1-tap switchable by the player at any time.
+ */
+final class FrameRateMode {
+    static final String EXTRA = "frame_rate_limit";
+    static final int DEFAULT = 60;
+    static final int[] CHOICES = {60, 30};
+
+    private FrameRateMode() {}
+
+    static boolean isLowEndOrOldDevice(Context context) {
+        try {
+            ActivityManager am = context.getSystemService(ActivityManager.class);
+            if (am == null) return false;
+            if (am.isLowRamDevice()) return true;
+            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            return mi.totalMem > 0 && mi.totalMem <= 4L * 1024L * 1024L * 1024L;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static int recommendedCacheBudgetMb(Context context) {
+        try {
+            ActivityManager am = context.getSystemService(ActivityManager.class);
+            if (am != null) {
+                if (am.isLowRamDevice()) return 36;
+                ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                long gib = mi.totalMem / (1024L * 1024L * 1024L);
+                if (gib <= 4) return 48;
+                if (gib <= 6) return 96;
+            }
+        } catch (Throwable ignored) {}
+        return 160;
+    }
+
+    static int normalize(int value) {
+        for (int choice : CHOICES) if (value == choice) return value;
+        return DEFAULT;
+    }
+
+    static int read(Context context) {
+        SharedPreferences sp = context.getSharedPreferences("display", Context.MODE_PRIVATE);
+        if (!sp.contains(EXTRA)) {
+            return isLowEndOrOldDevice(context) ? 30 : DEFAULT;
+        }
+        return normalize(sp.getInt(EXTRA, DEFAULT));
+    }
+
+    static void write(Context context, int value) {
+        context.getSharedPreferences("display", Context.MODE_PRIVATE).edit()
+            .putInt(EXTRA, normalize(value)).apply();
+    }
+}

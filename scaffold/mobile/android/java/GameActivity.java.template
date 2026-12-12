@@ -1,0 +1,660 @@
+package __ANDROID_PACKAGE__;
+
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.PerformanceHintManager;
+import android.os.Process;
+import android.util.Log;
+import android.util.TypedValue;
+import android.view.Display;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.GridLayout;
+import android.widget.LinearLayout;
+import android.widget.RelativeLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+import org.libsdl.app.SDLActivity;
+import java.io.File;
+import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Isolated `:game` SDL2 host Activity with:
+ *   1. Fail-closed `AppSession` lease acquisition BEFORE `loadLibraries()` / SDL thread startup,
+ *      and post-quiescence lease release AFTER `super.onDestroy()` + `nativeAwaitEngineQuiescent()`.
+ *   2. Full older / low-end device optimizations:
+ *      - Memory-tiered `HLE_LARGE_CACHE_MB` + `onTrimMemory` / `onLowMemory` native cache trim
+ *      - 60 / 30 FPS host pacer (`hle_present_set_fps_limit`)
+ *      - LTPO high-refresh floor (`Surface.setFrameRate(>=60f, FRAME_RATE_COMPATIBILITY_DEFAULT)`)
+ *        avoiding 30Hz<->120Hz touch gear-shift stutter
+ *      - Android 12+ ADPF `PerformanceHintManager.Session` (`16.67ms` / `33.33ms`) with 3-tier
+ *        thread fallback and persistent guest thread TID binding
+ *   3. Visibility-controlled top-right collapsible 9-action 3x3 Quick-Bar (`☰ 快捷栏`):
+ *      - Row 1: Auto (`自动`), Skip (`快进(关/开)`), Confirm (`确认`)
+ *      - Row 2: Context Menu (`右键菜单`), Save (`存档`), Load (`读档`)
+ *      - Row 3: Settings (`设置`, directly left of Return to Title), Return to Title (`返回标题`), Quit Game (`退出游戏`).
+ */
+public final class GameActivity extends SDLActivity {
+    private static final String TAG = "GalportGame";
+
+    /* Must match hle_quick_action_t & HLE_QA_RES_UNSUPPORTED in win32hle.h */
+    private static final int QA_RES_UNSUPPORTED = -2;
+    private static final int QA_AUTO            = 1;
+    private static final int QA_SKIP_TOGGLE     = 2;
+    private static final int QA_CONFIRM         = 3;
+    private static final int QA_CONTEXT_MENU    = 4;
+    private static final int QA_SAVE            = 5;
+    private static final int QA_LOAD            = 6;
+    private static final int QA_RETURN_TITLE    = 7;
+    private static final int QA_QUIT_GAME       = 8;
+    private static final int QA_SKIP_OFF        = 9;
+    private static final int QA_SETTINGS        = 10;
+
+    private final Object hintLock = new Object();
+    private final AtomicInteger adpfGeneration = new AtomicInteger(0);
+    private volatile boolean destroying;
+    private AppSession sessionLease;
+    private boolean sessionAcquired;
+    private boolean nativeLibsLoaded;
+    private PerformanceHintManager.Session hintSession;
+    private int[] hintTids;
+    private int targetFps = FrameRateMode.DEFAULT;
+    private boolean showQuickBar = true;
+    private boolean hideIdle, hudResumed;
+    private View wakeTarget;
+    private boolean skipActive;
+    private boolean menuExpanded;
+    private TextView togglePill;
+    private TextView skipPill;
+    private GridLayout menuPanel;
+    private String gameDirPath;
+    private String entryExeName;
+
+    private native void nativeAttachPerformanceBridge(int uiTid, int renderTid);
+    private native void nativeDetachPerformanceBridge();
+    private static native void nativeConfigureRuntime(String userDir, int dialoguePct, int fpsLimit,
+                                                      int cacheBudgetMb, int swipeLeftAction, int swipeRightAction);
+    private static native void nativeBindQuickKey(int action, String keyName);
+    private static native void nativeSetActionSupported(int action, int supported);
+    private static native int nativeIsActionSupported(int action);
+    private static native int nativeIsSkipActive();
+    private static native int nativeQuickAction(int action);
+    private static native void nativeFlushSaves();
+    private static native int nativeIsEngineQuiescent();
+    private static native int nativeAwaitEngineQuiescent(int timeoutMs);
+    private static native void nativeOnTrimMemory(int level);
+
+    private int resInt(String name, int fallback) {
+        int id = getResources().getIdentifier(name, "integer", getPackageName());
+        return id != 0 ? getResources().getInteger(id) : fallback;
+    }
+
+    private String resStr(String name, String fallback) {
+        int id = getResources().getIdentifier(name, "string", getPackageName());
+        return id != 0 ? getString(id) : fallback;
+    }
+
+    @Override public void loadLibraries() {
+        if (!sessionAcquired) {
+            return;
+        }
+        super.loadLibraries();
+        nativeLibsLoaded = !mBrokenLibraries;
+    }
+
+    @Override protected String[] getArguments() {
+        if (gameDirPath != null && entryExeName != null) {
+            return new String[] { new File(gameDirPath, entryExeName).getAbsolutePath() };
+        }
+        return super.getArguments();
+    }
+
+    @Override protected void onCreate(Bundle savedInstanceState) {
+        Intent intent = getIntent();
+        gameDirPath = intent != null ? intent.getStringExtra("game_dir") : null;
+        String userDir = intent != null ? intent.getStringExtra("user_dir") : null;
+        entryExeName = intent != null ? intent.getStringExtra("entry_exe") : null;
+        int dialoguePct = intent != null
+            ? DialogueSize.normalize(intent.getIntExtra(DialogueSize.EXTRA, DialogueSize.read(this)))
+            : DialogueSize.read(this);
+        targetFps = intent != null
+            ? FrameRateMode.normalize(intent.getIntExtra(FrameRateMode.EXTRA, FrameRateMode.read(this)))
+            : FrameRateMode.read(this);
+        showQuickBar = intent != null
+            ? intent.getBooleanExtra(QuickBarMode.EXTRA, QuickBarMode.read(this))
+            : QuickBarMode.read(this);
+        hideIdle = showQuickBar && (intent != null
+            ? intent.getBooleanExtra(QuickBarMode.IDLE_EXTRA, QuickBarMode.hideIdle(this))
+            : QuickBarMode.hideIdle(this));
+
+        try {
+            sessionLease = AppSession.acquire(this);
+            sessionAcquired = (sessionLease != null);
+        } catch (Exception ex) {
+            sessionAcquired = false;
+            Log.w(TAG, "Refusing SDL startup because session lease is busy: " + ex.getMessage());
+        }
+
+        if (!sessionAcquired) {
+            /* Call super.onCreate with loadLibraries() gated off so Android never throws
+             * SuperNotCalledException AND SDL never loads native libs or spawns SDLThread. */
+            mBrokenLibraries = true;
+            super.onCreate(savedInstanceState);
+            Toast.makeText(this, "已有导入、恢复或游戏会话正在进行，请稍后重试。", Toast.LENGTH_SHORT).show();
+            finish();
+            return;
+        }
+
+        super.onCreate(savedInstanceState);
+
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= 30
+                ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(lp);
+        }
+
+        int cacheMb = FrameRateMode.recommendedCacheBudgetMb(this);
+        int swipeLeft = resInt("gp_swipe_left_action", QA_SAVE);
+        int swipeRight = resInt("gp_swipe_right_action", QA_LOAD);
+        try {
+            nativeConfigureRuntime(userDir, dialoguePct, targetFps, cacheMb, swipeLeft, swipeRight);
+            nativeBindQuickKey(QA_AUTO, resStr("gp_qa_auto_key", "A"));
+            nativeBindQuickKey(QA_SKIP_TOGGLE, resStr("gp_qa_skip_key", "Left Ctrl"));
+            nativeBindQuickKey(QA_CONFIRM, resStr("gp_qa_confirm_key", "Return"));
+            nativeBindQuickKey(QA_SAVE, resStr("gp_qa_save_key", "S"));
+            nativeBindQuickKey(QA_LOAD, resStr("gp_qa_load_key", "L"));
+            nativeBindQuickKey(QA_SETTINGS, resStr("gp_qa_settings_key", "O"));
+            nativeBindQuickKey(QA_RETURN_TITLE, resStr("gp_qa_title_key", "T"));
+
+            nativeSetActionSupported(QA_AUTO, resInt("gp_cap_qa_auto", 1));
+            nativeSetActionSupported(QA_SKIP_TOGGLE, resInt("gp_cap_qa_skip", 1));
+            nativeSetActionSupported(QA_CONFIRM, resInt("gp_cap_qa_confirm", 1));
+            nativeSetActionSupported(QA_CONTEXT_MENU, resInt("gp_cap_qa_context_menu", 1));
+            nativeSetActionSupported(QA_SAVE, resInt("gp_cap_qa_save", 1));
+            nativeSetActionSupported(QA_LOAD, resInt("gp_cap_qa_load", 1));
+            nativeSetActionSupported(QA_SETTINGS, resInt("gp_cap_qa_settings", 1));
+            nativeSetActionSupported(QA_RETURN_TITLE, resInt("gp_cap_qa_return_title", 1));
+            nativeSetActionSupported(QA_QUIT_GAME, resInt("gp_cap_qa_quit_game", 1));
+
+            nativeAttachPerformanceBridge(Process.myTid(), 0);
+        } catch (UnsatisfiedLinkError ex) {
+            Log.w(TAG, "Native bridge not linked yet: " + ex.getMessage());
+        }
+
+        installSurfaceFrameRateFloor();
+        installHintSession(new int[] { Process.myTid() }, adpfGeneration.get());
+        if (showQuickBar) {
+            installQuickBar();
+        }
+    }
+
+    /**
+     * Never lock LTPO panels to 30Hz FIXED_SOURCE even in 30 FPS power-save mode:
+     * keep panel refresh >= 60Hz DEFAULT so touch wakeup never stalls on 30Hz->120Hz gear-shifts.
+     */
+    private void applySurfaceFrameRate(Surface surface) {
+        if (Build.VERSION.SDK_INT < 30 || surface == null || !surface.isValid()) return;
+        float panelHz = 60.0f;
+        try {
+            Display d = Build.VERSION.SDK_INT >= 30 ? getDisplay() : getWindowManager().getDefaultDisplay();
+            if (d != null && d.getRefreshRate() >= 60.0f) {
+                panelHz = Math.min(120.0f, d.getRefreshRate());
+            }
+        } catch (Throwable ignored) {}
+        float desiredHz = Math.max(60.0f, panelHz);
+        try {
+            surface.setFrameRate(desiredHz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+        } catch (Throwable ignored) {}
+    }
+
+    private void installSurfaceFrameRateFloor() {
+        if (mSurface == null || !(mSurface instanceof SurfaceView)) return;
+        SurfaceView sv = (SurfaceView) mSurface;
+        SurfaceHolder holder = sv.getHolder();
+        if (holder != null) {
+            if (holder.getSurface() != null && holder.getSurface().isValid()) {
+                applySurfaceFrameRate(holder.getSurface());
+            }
+            holder.addCallback(new SurfaceHolder.Callback() {
+                @Override public void surfaceCreated(SurfaceHolder h) { applySurfaceFrameRate(h.getSurface()); }
+                @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int ht) { applySurfaceFrameRate(h.getSurface()); }
+                @Override public void surfaceDestroyed(SurfaceHolder h) {}
+            });
+        }
+    }
+
+    private void installHintSession(int[] requestedTids, int scheduledGen) {
+        if (Build.VERSION.SDK_INT < 31 || destroying || requestedTids == null || requestedTids.length == 0) return;
+        if (isFinishing() || isDestroyed()) return;
+        PerformanceHintManager phm = getSystemService(PerformanceHintManager.class);
+        if (phm == null) return;
+        long targetNs = targetFps <= 30 ? 33_333_333L : 16_666_667L;
+        synchronized (hintLock) {
+            if (destroying || !sessionAcquired || adpfGeneration.get() != scheduledGen) return;
+            if (hintTids != null && Arrays.equals(hintTids, requestedTids) && hintSession != null) return;
+            if (hintSession != null) {
+                try { hintSession.close(); } catch (Throwable ignored) {}
+                hintSession = null;
+            }
+            /* 3-tier thread count fallback for OEM devices with narrow ADPF thread limits */
+            int[] counts = { requestedTids.length, Math.min(2, requestedTids.length), 1 };
+            for (int n : counts) {
+                if (n <= 0) continue;
+                int[] slice = Arrays.copyOf(requestedTids, n);
+                try {
+                    PerformanceHintManager.Session s = phm.createHintSession(slice, targetNs);
+                    if (s != null) {
+                        hintSession = s;
+                        hintTids = Arrays.copyOf(requestedTids, requestedTids.length);
+                        return;
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /** Invoked from native `ap_android_on_frame_presented()` on SDL video thread. */
+    @SuppressWarnings("unused")
+    public void onNativeFramePresented(long workDurationNs, int[] updatedTids) {
+        if (Build.VERSION.SDK_INT < 31 || destroying) return;
+        if (updatedTids != null && updatedTids.length > 0) {
+            final int scheduledGen = adpfGeneration.get();
+            final int[] copyTids = Arrays.copyOf(updatedTids, updatedTids.length);
+            runOnUiThread(() -> installHintSession(copyTids, scheduledGen));
+        }
+        if (workDurationNs > 0) {
+            synchronized (hintLock) {
+                if (!destroying && hintSession != null) {
+                    try {
+                        hintSession.reportActualWorkDuration(Math.min(workDurationNs, 100_000_000L));
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }
+    }
+
+    private GradientDrawable pillBg(int argbFill, int argbStroke, float radiusDp) {
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(argbFill);
+        gd.setCornerRadius(LauncherTheme.dp(this, radiusDp));
+        gd.setStroke(LauncherTheme.dp(this, 1), argbStroke);
+        return gd;
+    }
+
+    private boolean queryActionSupported(int action, String resCapName) {
+        if (resInt(resCapName, 1) == 0) return false;
+        try {
+            return nativeIsActionSupported(action) != 0;
+        } catch (UnsatisfiedLinkError ignored) {
+            return true;
+        }
+    }
+
+    private TextView makeHudPill(String label, boolean accent, boolean supported, View.OnClickListener listener) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(accent ? 0xfffff3d6 : 0xffffffff);
+        tv.setTypeface(LauncherTheme.font(true));
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tv.setGravity(Gravity.CENTER);
+        int px = LauncherTheme.dp(this, 10), py = LauncherTheme.dp(this, 6);
+        tv.setPadding(px, py, px, py);
+        tv.setBackground(pillBg(
+            accent ? 0xd85e3619 : 0xc4221818,
+            accent ? 0xffe8b455 : 0x8cd99c4e,
+            12f));
+        tv.setAlpha(supported ? 1.0f : 0.44f);
+        tv.setClickable(true);
+        tv.setFocusable(false);
+        tv.setOnClickListener(v -> {
+            scheduleIdleHide();
+            if (!supported) {
+                Toast.makeText(this, "当前游戏未启用「" + label + "」快捷能力", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            listener.onClick(v);
+        });
+        return tv;
+    }
+
+    private void syncSkipFromRuntime() {
+        if (!sessionAcquired) return;
+        try {
+            skipActive = (nativeIsSkipActive() != 0);
+        } catch (UnsatisfiedLinkError ignored) {}
+        refreshToggleAppearance();
+    }
+
+    private void refreshToggleAppearance() {
+        if (togglePill == null) return;
+        if (menuExpanded) {
+            togglePill.setText("✕ 收起菜单");
+            togglePill.setAlpha(0.96f);
+            togglePill.setBackground(pillBg(0xdc38231f, 0xffe8b455, 13f));
+        } else if (skipActive) {
+            togglePill.setText("☰ 快进中");
+            togglePill.setAlpha(0.92f);
+            togglePill.setBackground(pillBg(0xdc6e3b16, 0xffffc75f, 13f));
+        } else {
+            togglePill.setText("☰ 快捷栏");
+            togglePill.setAlpha(0.68f);
+            togglePill.setBackground(pillBg(0xb8221818, 0x8cd99c4e, 13f));
+        }
+        if (skipPill != null) {
+            skipPill.setText(skipActive ? "快进(开)" : "快进(关)");
+            skipPill.setBackground(pillBg(
+                skipActive ? 0xe07a4116 : 0xc4221818,
+                skipActive ? 0xffffcc66 : 0x8cd99c4e,
+                12f));
+        }
+    }
+
+    private void setMenuExpanded(boolean expanded) {
+        menuExpanded = expanded;
+        if (expanded) syncSkipFromRuntime();
+        if (menuPanel != null) menuPanel.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        refreshToggleAppearance();
+    }
+
+    private void triggerAction(int action, String label, boolean collapseAfter) {
+        try {
+            int r = nativeQuickAction(action);
+            if (r == QA_RES_UNSUPPORTED) {
+                Toast.makeText(this, "当前场景不支持「" + label + "」", Toast.LENGTH_SHORT).show();
+            }
+            skipActive = (nativeIsSkipActive() != 0);
+        } catch (UnsatisfiedLinkError ignored) {
+            skipActive = false;
+        }
+        if (collapseAfter) setMenuExpanded(false);
+        else refreshToggleAppearance();
+    }
+
+    // Only the bar's own interactions reset the timeout. Reading/tapping through dialogue
+    // should not keep it on screen. Never dispatch a game action from the timer or wake tap.
+    private final Runnable hideQuickBar = () -> {
+        if (!hideIdle || !hudResumed || destroying || !hasWindowFocus()) return;
+        setMenuExpanded(false);
+        togglePill.setVisibility(View.GONE);
+        wakeTarget.setVisibility(View.VISIBLE);
+    };
+
+    private void cancelIdleHide() {
+        if (togglePill != null) togglePill.removeCallbacks(hideQuickBar);
+    }
+
+    private void scheduleIdleHide() {
+        cancelIdleHide();
+        if (hideIdle && hudResumed && !destroying && hasWindowFocus()
+                && togglePill != null && togglePill.getVisibility() == View.VISIBLE) {
+            togglePill.postDelayed(hideQuickBar, 5000L);
+        }
+    }
+
+    private void wakeQuickBar() {
+        if (wakeTarget == null) return;
+        wakeTarget.setVisibility(View.GONE);
+        togglePill.setVisibility(View.VISIBLE);
+        syncSkipFromRuntime();
+        scheduleIdleHide();
+    }
+
+    private void installQuickBar() {
+        if (mLayout == null) return;
+
+        LinearLayout container = new LinearLayout(this) {
+            @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                int action = event.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) cancelIdleHide();
+                boolean handled = super.dispatchTouchEvent(event);
+                if (!handled || action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    scheduleIdleHide();
+                }
+                return handled;
+            }
+        };
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setGravity(Gravity.END);
+
+        togglePill = makeHudPill("☰ 快捷栏", false, true, v -> setMenuExpanded(!menuExpanded));
+
+        menuPanel = new GridLayout(this);
+        menuPanel.setColumnCount(3);
+        int p = LauncherTheme.dp(this, 7);
+        menuPanel.setPadding(p, p, p, p);
+        menuPanel.setBackground(pillBg(0xd8191212, 0x99d99c4e, 15f));
+        menuPanel.setVisibility(View.GONE);
+
+        TextView autoBtn = makeHudPill("自动", false,
+            queryActionSupported(QA_AUTO, "gp_cap_qa_auto"),
+            v -> triggerAction(QA_AUTO, "自动", true));
+        skipPill = makeHudPill("快进(关)", false,
+            queryActionSupported(QA_SKIP_TOGGLE, "gp_cap_qa_skip"),
+            v -> triggerAction(QA_SKIP_TOGGLE, "快进", false));
+        TextView confirmBtn = makeHudPill("确认", false,
+            queryActionSupported(QA_CONFIRM, "gp_cap_qa_confirm"),
+            v -> triggerAction(QA_CONFIRM, "确认", false));
+        TextView rmbBtn = makeHudPill("右键菜单", false,
+            queryActionSupported(QA_CONTEXT_MENU, "gp_cap_qa_context_menu"),
+            v -> triggerAction(QA_CONTEXT_MENU, "右键菜单", true));
+        TextView saveBtn = makeHudPill("存档", false,
+            queryActionSupported(QA_SAVE, "gp_cap_qa_save"),
+            v -> triggerAction(QA_SAVE, "存档", true));
+        TextView loadBtn = makeHudPill("读档", false,
+            queryActionSupported(QA_LOAD, "gp_cap_qa_load"),
+            v -> triggerAction(QA_LOAD, "读档", true));
+        TextView settingsBtn = makeHudPill("设置", false,
+            queryActionSupported(QA_SETTINGS, "gp_cap_qa_settings"),
+            v -> triggerAction(QA_SETTINGS, "设置", true));
+        TextView titleBtn = makeHudPill("返回标题", false,
+            queryActionSupported(QA_RETURN_TITLE, "gp_cap_qa_return_title"),
+            v -> {
+                setMenuExpanded(false);
+                new AlertDialog.Builder(this)
+                    .setTitle("返回标题画面")
+                    .setMessage("确定要返回游戏标题画面吗？未保存的进度可能会丢失。")
+                    .setPositiveButton("返回标题", (d, w) -> triggerAction(QA_RETURN_TITLE, "返回标题", true))
+                    .setNegativeButton("继续游戏", null)
+                    .show();
+            });
+        TextView quitBtn = makeHudPill("退出游戏", true,
+            queryActionSupported(QA_QUIT_GAME, "gp_cap_qa_quit_game"),
+            v -> {
+                setMenuExpanded(false);
+                new AlertDialog.Builder(this)
+                    .setTitle("退出游戏")
+                    .setMessage("确定要退出游戏返回启动器吗？退出前会自动同步已写入的存档数据。")
+                    .setPositiveButton("退出游戏", (d, w) -> {
+                        try { nativeFlushSaves(); } catch (UnsatisfiedLinkError ignored) {}
+                        triggerAction(QA_QUIT_GAME, "退出游戏", true);
+                        finish();
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+            });
+
+        /* 3x3 grid: Row 3 places 设置 (settingsBtn) directly to the left of 返回标题 (titleBtn)! */
+        TextView[] items = {
+            autoBtn, skipPill, confirmBtn,
+            rmbBtn, saveBtn, loadBtn,
+            settingsBtn, titleBtn, quitBtn
+        };
+        int cellGap = LauncherTheme.dp(this, 5);
+        int minCellW = LauncherTheme.dp(this, 74);
+        for (int i = 0; i < items.length; i++) {
+            items[i].setMinWidth(minCellW);
+            GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
+            glp.setMargins(i % 3 == 0 ? 0 : cellGap, i < 3 ? 0 : cellGap, 0, 0);
+            menuPanel.addView(items[i], glp);
+        }
+
+        container.addView(togglePill, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams panelLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        panelLp.topMargin = LauncherTheme.dp(this, 6);
+        container.addView(menuPanel, panelLp);
+        if (hideIdle) {
+            // The transparent target is the only touchable view while idle; no full-screen overlay.
+            wakeTarget = new View(this);
+            wakeTarget.setContentDescription("唤回快捷栏");
+            wakeTarget.setVisibility(View.GONE);
+            wakeTarget.setOnClickListener(v -> wakeQuickBar());
+            int side = LauncherTheme.dp(this, 48);
+            container.addView(wakeTarget, new LinearLayout.LayoutParams(side, side));
+        }
+
+        int baseMargin = LauncherTheme.dp(this, 10);
+        // The SDL host may be a RelativeLayout. Its children must retain that
+        // parent's LayoutParams even after cutout/rotation inset callbacks.
+        ViewGroup parent = mLayout;
+        final int wrap = ViewGroup.LayoutParams.WRAP_CONTENT;
+        final ViewGroup.MarginLayoutParams initial;
+        if (parent instanceof RelativeLayout) {
+            RelativeLayout.LayoutParams relative = new RelativeLayout.LayoutParams(wrap, wrap);
+            relative.addRule(RelativeLayout.ALIGN_PARENT_TOP);
+            relative.addRule(RelativeLayout.ALIGN_PARENT_RIGHT);
+            initial = relative;
+        } else {
+            initial = new FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP | Gravity.RIGHT);
+        }
+        initial.setMargins(baseMargin, baseMargin, baseMargin, baseMargin);
+        container.setOnApplyWindowInsetsListener((v, insets) -> {
+            int top = baseMargin, right = baseMargin;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets cut = insets.getInsets(
+                    WindowInsets.Type.displayCutout() | WindowInsets.Type.systemBars());
+                top += cut.top;
+                right += cut.right;
+            }
+            ViewGroup.LayoutParams current = v.getLayoutParams();
+            if (current instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams margins = (ViewGroup.MarginLayoutParams) current;
+                if (margins.topMargin != top || margins.rightMargin != right) {
+                    margins.topMargin = top;
+                    margins.rightMargin = right;
+                    v.setLayoutParams(margins);
+                }
+            }
+            return insets;
+        });
+        parent.addView(container, initial);
+        syncSkipFromRuntime();
+    }
+
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (sessionAcquired) {
+            try { nativeOnTrimMemory(level); } catch (UnsatisfiedLinkError ignored) {}
+        }
+    }
+
+    @Override public void onLowMemory() {
+        super.onLowMemory();
+        if (sessionAcquired) {
+            try { nativeOnTrimMemory(80); } catch (UnsatisfiedLinkError ignored) {}
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        hudResumed = true;
+        syncSkipFromRuntime();
+        scheduleIdleHide();
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) scheduleIdleHide();
+        else cancelIdleHide();
+        if (!hasFocus && sessionAcquired) {
+            try { nativeQuickAction(QA_SKIP_OFF); } catch (UnsatisfiedLinkError ignored) {}
+        }
+        syncSkipFromRuntime();
+    }
+
+    @Override protected void onPause() {
+        hudResumed = false;
+        cancelIdleHide();
+        skipActive = false;
+        refreshToggleAppearance();
+        if (sessionAcquired) {
+            try {
+                nativeQuickAction(QA_SKIP_OFF);
+                nativeFlushSaves();
+            } catch (UnsatisfiedLinkError ignored) {}
+        }
+        super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        cancelIdleHide();
+        final AppSession leaseToFinish;
+        final boolean wasAcquired;
+        final boolean hadNativeLibs;
+        synchronized (hintLock) {
+            destroying = true;
+            adpfGeneration.incrementAndGet();
+            if (hintSession != null && Build.VERSION.SDK_INT >= 31) {
+                try { hintSession.close(); } catch (Throwable ignored) {}
+                hintSession = null;
+            }
+            hintTids = null;
+        }
+        leaseToFinish = sessionLease;
+        wasAcquired = sessionAcquired;
+        hadNativeLibs = nativeLibsLoaded;
+        sessionLease = null;
+        sessionAcquired = false;
+
+        if (wasAcquired && hadNativeLibs) {
+            try {
+                nativeQuickAction(QA_SKIP_OFF);
+                nativeFlushSaves();
+                nativeDetachPerformanceBridge();
+            } catch (UnsatisfiedLinkError ignored) {}
+        }
+
+        /* Wait for SDLThread teardown inside super.onDestroy() before evaluating engine quiescence. */
+        super.onDestroy();
+
+        if (leaseToFinish != null) {
+            if (!wasAcquired || !hadNativeLibs) {
+                try { leaseToFinish.close(); } catch (Exception ignored) {}
+            } else {
+                boolean quiescent = false;
+                try {
+                    quiescent = (nativeAwaitEngineQuiescent(1500) != 0);
+                } catch (UnsatisfiedLinkError ignored) {
+                    quiescent = false;
+                }
+                if (quiescent) {
+                    try { leaseToFinish.close(); } catch (Exception ignored) {}
+                } else {
+                    Log.w(TAG, "Engine not yet quiescent after 1500ms; retaining AppSession lease until background quiescence");
+                    leaseToFinish.releaseWhenQuiescent(() -> {
+                        try {
+                            return nativeIsEngineQuiescent() != 0;
+                        } catch (UnsatisfiedLinkError ex) {
+                            return false;
+                        }
+                    }, 100L);
+                }
+            }
+        }
+    }
+}

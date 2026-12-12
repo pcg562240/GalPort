@@ -1,0 +1,829 @@
+package __ANDROID_PACKAGE__;
+
+import android.content.Context;
+import android.net.Uri;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InterruptedIOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.text.Normalizer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
+
+/**
+ * Crash-safe transactional save backup & restore (v2.1.1 / T01 & T09):
+ *   1. Exports versioned `gp-save-manifest.json` (`schema_version = 2`) with explicit `profile_id`,
+ *      `save_subpath`, per-file normalized relative path, byte length, and SHA-256 digest (plus
+ *      `gp-save-backup.txt` marker for data-pack importer detection).
+ *   2. Restricts scope strictly to `profile.saveRoots` (exact `save_subpath` + declared roots, never
+ *      sweeping unrelated sibling folders under `Brand/`) plus declared `profile.saveRootFiles`.
+ *   3. Restores transactionally:
+ *      - Rejects missing identity manifest/marker (never accepts anonymous ZIPs).
+ *      - Extracts, CRC-checks, SHA-256-verifies, and fsyncs the ENTIRE archive into an isolated
+ *        same-filesystem staging directory BEFORE touching `userRoot`.
+ *      - Builds the complete post-restore tree `.tx-next-<uuid>` and commits via a crash-safe
+ *        rollback journal `.tx-journal-<id>.json` + atomic directory swap. Any error on entry #2..#N,
+ *        tail marker mismatch, duplicate/alias entry, disk-full, or interrupt leaves `userRoot`
+ *        100% byte-identical.
+ */
+final class SaveBackup {
+    static final String MANIFEST_ENTRY = "gp-save-manifest.json";
+    static final String MARKER_ENTRY = "gp-save-backup.txt";
+    static final int MAX_MANIFEST_UTF8_BYTES = 4 * 1024 * 1024;
+    private static final int SCHEMA_VERSION = 2;
+    private static final int MAX_ENTRIES = 4096;
+    private static final int MAX_PAYLOAD_ENTRIES = MAX_ENTRIES - 2;
+    private static final int MAX_SAVE_COLLECT_DEPTH = DataProfile.MAX_SAVE_PATH_SEGMENTS;
+    private static final int MAX_USERDATA_SNAPSHOT_DEPTH = 128;
+    private static final long LIMIT = 256L * 1024 * 1024;
+    private static final long SNAPSHOT_FILE_LIMIT = 4L * 1024 * 1024 * 1024;
+
+    private SaveBackup() {}
+
+    static File userRoot(Context c, DataProfile profile) {
+        return new File(c.getFilesDir(), "userdata/" + profile.id);
+    }
+
+    private static File journalFile(File userRoot, String profileId) {
+        return new File(userRoot.getParentFile(), ".tx-journal-" + profileId + ".json");
+    }
+
+    private static void writeJournalSynced(File jf, String profileId, String txId, String state,
+                                           File prevDir, File nextDir, File stageDir) throws IOException {
+        File tmp = new File(jf.getParentFile(), jf.getName() + ".tmp");
+        byte[] jBytes;
+        try {
+            JSONObject obj = new JSONObject()
+                .put("schema_version", SCHEMA_VERSION)
+                .put("profile_id", profileId)
+                .put("tx_id", txId)
+                .put("state", state)
+                .put("backup", prevDir.getName())
+                .put("next", nextDir.getName());
+            if (stageDir != null) obj.put("stage", stageDir.getName());
+            jBytes = obj.toString().getBytes(StandardCharsets.UTF_8);
+        } catch (JSONException ex) {
+            throw new IOException("无法序列化存档事务日志", ex);
+        }
+        try (FileOutputStream jOut = new FileOutputStream(tmp)) {
+            jOut.write(jBytes);
+            jOut.getFD().sync();
+        }
+        if (!tmp.renameTo(jf)) {
+            if (jf.exists() && (!jf.delete() || !tmp.renameTo(jf))) {
+                tmp.delete();
+                throw new IOException("无法原子更新存档事务日志");
+            }
+        }
+    }
+
+    private static boolean isSingleChildName(String name) {
+        return name != null && !name.isEmpty() && !".".equals(name) && !"..".equals(name)
+            && name.indexOf('/') < 0 && name.indexOf('\\') < 0;
+    }
+
+    private static boolean hasAnyRegularFile(File dir, int depth) {
+        if (dir == null || depth > MAX_USERDATA_SNAPSHOT_DEPTH || Files.isSymbolicLink(dir.toPath()) || !dir.isDirectory()) {
+            return false;
+        }
+        File[] list = dir.listFiles();
+        if (list == null) return false;
+        for (File f : list) {
+            if (Files.isSymbolicLink(f.toPath())) continue;
+            if (Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)) return true;
+            if (f.isDirectory() && hasAnyRegularFile(f, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Deterministic startup / pre-operation recovery if process crashed mid-directory-swap.
+     *
+     * Fail-closed rules (v2.1.2–v2.1.3 / T01 & T03):
+     *   - Validates journal profile_id, state, transaction suffix, canonical sibling containment,
+     *     and physical directory combination BEFORE executing any rename, deletion, or orphan cleanup.
+     *   - Never deletes sibling game directories or wipes surviving `.tx-prev` / `.tx-next` when
+     *     `target`, `prev`, and `next` coexist ambiguously.
+     */
+    static void recoverPendingTransaction(Context c, DataProfile profile) throws IOException {
+        File target = userRoot(c, profile);
+        File parent = target.getParentFile();
+        if (parent == null || !parent.isDirectory()) return;
+        if (Files.isSymbolicLink(parent.toPath())) {
+            throw new IOException("存档父目录为符号链接，已阻止事务恢复");
+        }
+        String parentCanon = parent.getCanonicalPath();
+        File jf = journalFile(target, profile.id);
+        if (jf.exists()) {
+            if (!jf.isFile() || Files.isSymbolicLink(jf.toPath())) {
+                throw new IOException("存档事务日志状态异常，已阻止写入以保护现有数据");
+            }
+            JSONObject j;
+            try {
+                String raw = new String(Files.readAllBytes(jf.toPath()), StandardCharsets.UTF_8);
+                j = new JSONObject(raw);
+            } catch (Exception ex) {
+                throw new IOException("存档事务日志无法解析，已保留快照并进入只读保护状态", ex);
+            }
+
+            String jPid;
+            try {
+                jPid = j.getString("profile_id");
+            } catch (JSONException ex) {
+                throw new IOException("存档事务日志缺少合法 profile_id，已保留现场并进入只读保护状态", ex);
+            }
+            if (!profile.id.equals(jPid)) {
+                throw new IOException("存档事务日志 profile_id 与当前游戏不一致，已拒绝清理并进入只读保护状态");
+            }
+
+            String state = "PREPARED";
+            if (j.optString("state", null) != null) {
+                try {
+                    state = j.getString("state");
+                } catch (JSONException ex) {
+                    throw new IOException("存档事务日志 state 类型非法，已保留现场并进入只读保护状态", ex);
+                }
+                if (!"PREPARED".equals(state) && !"COMMITTED".equals(state)) {
+                    throw new IOException("存档事务日志包含未知状态 (" + state + ")，已保留现场并进入只读保护状态");
+                }
+            }
+
+            String backupName;
+            String nextName;
+            String stageName = "";
+            try {
+                backupName = j.getString("backup");
+                nextName = j.getString("next");
+                if (j.optString("stage", null) != null) {
+                    stageName = j.getString("stage");
+                }
+            } catch (JSONException ex) {
+                throw new IOException("存档事务日志目录字段类型非法，已保留现场", ex);
+            }
+
+            String prevPfx = ".tx-prev-" + profile.id + "-";
+            String nextPfx = ".tx-next-" + profile.id + "-";
+            String stagePfx = ".tx-stage-" + profile.id + "-";
+            if (!isSingleChildName(backupName) || !isSingleChildName(nextName)
+                    || (!stageName.isEmpty() && !isSingleChildName(stageName))) {
+                throw new IOException("存档事务日志含非法或越界目录名，已拒绝执行清理");
+            }
+            if (!backupName.startsWith(prevPfx) || backupName.length() <= prevPfx.length()) {
+                throw new IOException("存档事务日志 backup 目录归属校验失败：" + backupName);
+            }
+            String txSuffix = backupName.substring(prevPfx.length());
+            if (!nextName.equals(nextPfx + txSuffix)) {
+                throw new IOException("存档事务日志 next 目录与 backup 事务后缀不一致");
+            }
+            if (!stageName.isEmpty() && !stageName.equals(stagePfx + txSuffix)) {
+                throw new IOException("存档事务日志 stage 目录与事务后缀不一致");
+            }
+            if (j.optString("tx_id", null) != null) {
+                String rawTx;
+                try {
+                    rawTx = j.getString("tx_id");
+                } catch (JSONException ex) {
+                    throw new IOException("存档事务日志 tx_id 类型非法", ex);
+                }
+                if (!txSuffix.equals(rawTx)) {
+                    throw new IOException("存档事务日志 tx_id 与目录后缀不一致");
+                }
+            }
+
+            File prev = new File(parent, backupName);
+            File next = new File(parent, nextName);
+            File stage = stageName.isEmpty() ? null : new File(parent, stageName);
+
+            for (File cand : new File[] {target, prev, next, stage}) {
+                if (cand == null) continue;
+                if (Files.isSymbolicLink(cand.toPath())) {
+                    throw new IOException("存档事务目录含符号链接 (" + cand.getName() + ")，已拒绝恢复清理");
+                }
+                File candParent = cand.getParentFile();
+                if (candParent == null || !candParent.getCanonicalPath().equals(parentCanon)) {
+                    throw new IOException("存档事务目录父路径越界：" + cand.getName());
+                }
+                if (cand != target && cand.getName().equals(target.getName())) {
+                    throw new IOException("存档事务快照目录不得与目标根目录同名");
+                }
+            }
+
+            boolean targetExists = target.exists();
+            boolean prevExists = prev.exists();
+            boolean nextExists = next.exists();
+            if ((targetExists && !target.isDirectory())
+                    || (prevExists && !prev.isDirectory())
+                    || (nextExists && !next.isDirectory())
+                    || (stage != null && stage.exists() && !stage.isDirectory())) {
+                throw new IOException("存档事务路径存在非目录文件，已保留现场并进入只读保护状态");
+            }
+
+            if ("COMMITTED".equals(state)) {
+                if (targetExists && nextExists) {
+                    throw new IOException("已提交事务同时存在目标目录与 next 快照，状态歧义，已保留数据进入保护模式");
+                }
+                if (!targetExists) {
+                    File candidate = nextExists ? next : (prevExists ? prev : null);
+                    if (candidate == null || !candidate.renameTo(target) || !target.isDirectory()) {
+                        throw new IOException("已提交存档目录恢复改名失败，已保留事务快照等待重试");
+                    }
+                }
+                boolean cleanPrev = deleteTree(prev, 0);
+                boolean cleanNext = deleteTree(next, 0);
+                deleteTree(stage, 0);
+                if (!cleanPrev || !cleanNext || (!jf.delete() && jf.exists())) {
+                    throw new IOException("无法清理已完成的存档事务日志");
+                }
+                return;
+            }
+
+            /* State is PREPARED (interrupted before commit completion) */
+            if (!targetExists) {
+                File restoreSrc = prevExists ? prev : (nextExists ? next : null);
+                if (restoreSrc == null) {
+                    throw new IOException("存档事务中断且缺少可恢复快照目录，已进入只读保护状态");
+                }
+                if (!restoreSrc.renameTo(target) || !target.isDirectory()) {
+                    /* CRITICAL (R02): Do NOT delete prev, next, or journal! */
+                    throw new IOException("存档事务自动恢复改名失败（已完整保留旧存档快照与日志，解除权限/存储异常后可重试）");
+                }
+                boolean cleanedOther = true;
+                if (prev.exists()) cleanedOther = deleteTree(prev, 0) && cleanedOther;
+                if (next.exists()) cleanedOther = deleteTree(next, 0) && cleanedOther;
+                if (stage != null && stage.exists()) deleteTree(stage, 0);
+                if (!cleanedOther || (!jf.delete() && jf.exists())) {
+                    throw new IOException("存档已恢复至原目录，但清理残留事务文件未完成");
+                }
+            } else {
+                if (prevExists && nextExists) {
+                    /* CRITICAL (T03): target + prev + next all exist! Never delete prev or next! */
+                    throw new IOException("检测到目标存档目录与新旧事务快照三者并存的异常状态，已完整保留全部快照并进入只读保护模式");
+                }
+                if (prevExists && !hasAnyRegularFile(target, 0) && hasAnyRegularFile(prev, 0)) {
+                    throw new IOException("目标存档目录为空但旧版事务快照仍含存档数据，已保留旧版快照并进入只读保护模式");
+                }
+                boolean cleanPrev = !prevExists || deleteTree(prev, 0);
+                boolean cleanNext = !nextExists || deleteTree(next, 0);
+                if (stage != null && stage.exists()) deleteTree(stage, 0);
+                if (!cleanPrev || !cleanNext || (!jf.delete() && jf.exists())) {
+                    throw new IOException("清理已恢复的存档事务日志失败");
+                }
+            }
+        }
+
+        File[] leftovers = parent.listFiles();
+        if (leftovers != null && !jf.exists() && target.isDirectory()) {
+            String pfx1 = ".tx-stage-" + profile.id + "-";
+            String pfx2 = ".tx-next-" + profile.id + "-";
+            String pfx3 = ".tx-prev-" + profile.id + "-";
+            String pfx4 = ".tx-export-" + profile.id + "-";
+            for (File f : leftovers) {
+                if (Files.isSymbolicLink(f.toPath())) continue;
+                String n = f.getName();
+                if (n.startsWith(pfx1) || n.startsWith(pfx2) || n.startsWith(pfx3) || n.startsWith(pfx4)) {
+                    deleteTree(f, 0);
+                }
+            }
+        }
+    }
+
+    private static boolean deleteTree(File f, int depth) {
+        if (f == null || !f.exists()) return true;
+        if (depth > MAX_USERDATA_SNAPSHOT_DEPTH + 16) return false;
+        if (!Files.isSymbolicLink(f.toPath()) && f.isDirectory()) {
+            File[] children = f.listFiles();
+            if (children == null) return false;
+            for (File ch : children) {
+                if (!deleteTree(ch, depth + 1)) return false;
+            }
+        }
+        return f.delete() || !f.exists();
+    }
+
+    private static String hex(byte[] digest) {
+        char[] chars = "0123456789abcdef".toCharArray();
+        char[] out = new char[digest.length * 2];
+        int i = 0;
+        for (byte b : digest) {
+            out[i++] = chars[(b >>> 4) & 15];
+            out[i++] = chars[b & 15];
+        }
+        return new String(out);
+    }
+
+    private static String sha256OfFile(File f) throws IOException {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[65536];
+            try (InputStream in = new FileInputStream(f)) {
+                for (int n; (n = in.read(buf)) != -1; ) {
+                    md.update(buf, 0, n);
+                }
+            }
+            return hex(md.digest());
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IOException(ex);
+        }
+    }
+
+    static void registerExportSaveCandidate(File sourceFile, String normRel, List<File> out, List<String> rels,
+                                            Map<String, File> seenByAlias) throws IOException {
+        String aliasKey = normRel.toLowerCase(Locale.ROOT);
+        File existing = seenByAlias.get(aliasKey);
+        if (existing != null) {
+            if (Files.isSameFile(existing.toPath(), sourceFile.toPath())) {
+                /* Overlapping saveRoots or case-insensitive alias pointing to the exact same physical entity: deduplicate. */
+                return;
+            }
+            throw new IOException("待导出存档存在 NFC 归一化或大小写撞名的不同源文件：" + normRel);
+        }
+        if (out.size() >= MAX_PAYLOAD_ENTRIES) {
+            throw new IOException("待导出存档文件数量超过安全上限 (" + MAX_PAYLOAD_ENTRIES + ")");
+        }
+        seenByAlias.put(aliasKey, sourceFile);
+        out.add(sourceFile);
+        rels.add(normRel);
+    }
+
+    private static void collectDirFiles(DataProfile profile, File base, String relPrefix, List<File> out, List<String> rels,
+                                        Map<String, File> seenByAlias, int depth) throws IOException {
+        if (!base.exists()) return;
+        if (depth > MAX_SAVE_COLLECT_DEPTH) {
+            throw new IOException("存档目录层级超过安全上限 (" + MAX_SAVE_COLLECT_DEPTH + ")：" + relPrefix);
+        }
+        if (Files.isSymbolicLink(base.toPath()) || !base.isDirectory()) {
+            throw new IOException("存档子目录类型异常（拒绝符号链接）：" + relPrefix);
+        }
+        File[] list = base.listFiles();
+        if (list == null) {
+            throw new IOException("无法读取存档目录：" + relPrefix);
+        }
+        Arrays.sort(list, Comparator.comparing(File::getName));
+        for (File f : list) {
+            String name = Normalizer.normalize(f.getName(), Normalizer.Form.NFC);
+            if (name.startsWith(".")) continue;
+            if (Files.isSymbolicLink(f.toPath())) continue;
+            String rel = relPrefix + "/" + name;
+            if (f.isDirectory()) {
+                collectDirFiles(profile, f, rel, out, rels, seenByAlias, depth + 1);
+            } else if (Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                if (!profile.isAllowedSaveRelativePath(rel)) {
+                    throw new IOException("待导出存档路径超出可恢复相对路径范围（最多 " + DataProfile.MAX_SAVE_PATH_SEGMENTS + " 段）：" + rel);
+                }
+                registerExportSaveCandidate(f, rel, out, rels, seenByAlias);
+            }
+        }
+    }
+
+    private static long copyStream(InputStream in, OutputStream out, long remaining, MessageDigest sha) throws IOException {
+        byte[] b = new byte[65536];
+        long nTotal = 0;
+        for (int n; (n = in.read(b)) != -1; ) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("操作已中断");
+            if (n == 0) continue;
+            nTotal += n;
+            if (nTotal > remaining) throw new IOException("存档备份超过 256 MiB 安全上限");
+            if (sha != null) sha.update(b, 0, n);
+            out.write(b, 0, n);
+        }
+        return nTotal;
+    }
+
+    private static void copyTreeSynced(File srcDir, File dstDir, int depth) throws IOException {
+        if (!srcDir.exists()) return;
+        if (depth > MAX_USERDATA_SNAPSHOT_DEPTH) {
+            throw new IOException("现有 userdata 目录层级超过安全快照上限 (" + MAX_USERDATA_SNAPSHOT_DEPTH + ")，已中止恢复以保护全部旧数据");
+        }
+        if (Files.isSymbolicLink(srcDir.toPath()) || !srcDir.isDirectory()) {
+            throw new IOException("现有 userdata 含符号链接或异常目录，已中止恢复以保护旧数据");
+        }
+        if (!dstDir.isDirectory() && !dstDir.mkdirs()) {
+            throw new IOException("无法创建事务暂存目录");
+        }
+        File[] list = srcDir.listFiles();
+        if (list == null) {
+            throw new IOException("无法完整枚举现有 userdata 目录 (" + srcDir.getName() + ")，已中止恢复以保护旧数据");
+        }
+        for (File f : list) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("操作已中断");
+            String name = f.getName();
+            if (depth == 0 && name.startsWith(".tx-")) continue;
+            if (Files.isSymbolicLink(f.toPath())) {
+                throw new IOException("现有 userdata 内含符号链接 (" + name + ")，已中止整树替换以防丢失");
+            }
+            File target = new File(dstDir, name);
+            if (f.isDirectory()) {
+                copyTreeSynced(f, target, depth + 1);
+            } else if (Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                long expectedLen = f.length();
+                long copiedBytes;
+                try (FileInputStream in = new FileInputStream(f);
+                     FileOutputStream out = new FileOutputStream(target)) {
+                    copiedBytes = copyStream(in, out, SNAPSHOT_FILE_LIMIT, null);
+                    out.getFD().sync();
+                }
+                if (copiedBytes != expectedLen) {
+                    throw new IOException("快照复制长度不一致 (" + name + ")，已中止恢复");
+                }
+            } else {
+                throw new IOException("现有 userdata 内含非常规文件 (" + name + ")，已中止恢复以保护旧数据");
+            }
+        }
+    }
+
+    static int write(Context c, DataProfile profile, Uri target) throws IOException {
+        recoverPendingTransaction(c, profile);
+        File root = userRoot(c, profile);
+        List<File> files = new ArrayList<>();
+        List<String> rels = new ArrayList<>();
+        Map<String, File> seenByAlias = new LinkedHashMap<>();
+
+        if (!profile.saveRootFiles.isEmpty() && root.isDirectory() && !Files.isSymbolicLink(root.toPath())) {
+            File[] rootList = root.listFiles();
+            if (rootList != null) {
+                Arrays.sort(rootList, Comparator.comparing(File::getName));
+                Set<String> allowedRootLower = new HashSet<>();
+                for (String rf : profile.saveRootFiles) {
+                    allowedRootLower.add(Normalizer.normalize(rf, Normalizer.Form.NFC).toLowerCase(Locale.ROOT));
+                }
+                for (File f : rootList) {
+                    String normRf = Normalizer.normalize(f.getName(), Normalizer.Form.NFC);
+                    if (normRf.startsWith(".")) continue;
+                    if (!allowedRootLower.contains(normRf.toLowerCase(Locale.ROOT))) continue;
+                    if (!Files.isSymbolicLink(f.toPath()) && Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                        if (!profile.isAllowedSaveRelativePath(normRf)) {
+                            throw new IOException("待导出根目录存档文件名不符合恢复规范：" + normRf);
+                        }
+                        registerExportSaveCandidate(f, normRf, files, rels, seenByAlias);
+                    }
+                }
+            }
+        }
+        for (String rf : profile.saveRootFiles) {
+            String normRf = Normalizer.normalize(rf, Normalizer.Form.NFC);
+            File f = new File(root, normRf);
+            if (f.exists() && !Files.isSymbolicLink(f.toPath())
+                    && Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                if (!profile.isAllowedSaveRelativePath(normRf)) {
+                    throw new IOException("待导出根目录存档文件名不符合恢复规范：" + normRf);
+                }
+                registerExportSaveCandidate(f, normRf, files, rels, seenByAlias);
+            }
+        }
+        for (String sub : profile.saveRoots) {
+            collectDirFiles(profile, new File(root, sub), sub, files, rels, seenByAlias, 0);
+        }
+        if (files.isEmpty()) {
+            throw new IOException("当前还没有可导出的存档；请先在游戏中保存一次进度");
+        }
+
+        String rootCanonPrefix = root.getCanonicalPath() + File.separator;
+        JSONArray manifestRows = new JSONArray();
+        long totalBytes = 0;
+        for (int i = 0; i < files.size(); i++) {
+            File f = files.get(i);
+            if (!f.getCanonicalPath().startsWith(rootCanonPrefix)) {
+                throw new IOException("待导出存档路径越界：" + rels.get(i));
+            }
+            long len = f.length();
+            totalBytes = Math.addExact(totalBytes, len);
+            if (totalBytes > LIMIT) throw new IOException("存档总大小超过 256 MiB 安全上限");
+            try {
+                manifestRows.put(new JSONObject()
+                    .put("path", rels.get(i))
+                    .put("bytes", len)
+                    .put("sha256", sha256OfFile(f)));
+            } catch (JSONException ex) {
+                throw new IOException("无法构建存档清单 JSON", ex);
+            }
+        }
+
+        byte[] manifestBytes;
+        try {
+            JSONObject manifest = new JSONObject()
+                .put("schema_version", SCHEMA_VERSION)
+                .put("backup_format", "galport-save-backup-v2")
+                .put("profile_id", profile.id)
+                .put("save_subpath", profile.saveSubpath)
+                .put("files", manifestRows);
+            manifestBytes = manifest.toString().getBytes(StandardCharsets.UTF_8);
+        } catch (JSONException ex) {
+            throw new IOException("无法序列化存档清单 JSON", ex);
+        }
+        if (manifestBytes.length > MAX_MANIFEST_UTF8_BYTES) {
+            throw new IOException("存档清单元数据大小 (" + manifestBytes.length + " B) 超过恢复契约上限 ("
+                + MAX_MANIFEST_UTF8_BYTES + " B)，已中止导出并保留原有备份");
+        }
+
+        /* Stage entire backup ZIP into an isolated temp file BEFORE opening/truncating target Uri (T02) */
+        File parent = root.getParentFile();
+        if (parent == null || (!parent.isDirectory() && !parent.mkdirs())) {
+            throw new IOException("无法创建存档导出暂存目录");
+        }
+        File stagedExport = new File(parent, ".tx-export-" + profile.id + "-" + UUID.randomUUID() + ".zip");
+        int count = 0;
+        try {
+            long remain = LIMIT;
+            try (FileOutputStream stagedFos = new FileOutputStream(stagedExport);
+                 ZipOutputStream zip = new ZipOutputStream(new BufferedOutputStream(stagedFos))) {
+                zip.putNextEntry(new ZipEntry(MANIFEST_ENTRY));
+                zip.write(manifestBytes);
+                zip.closeEntry();
+
+                zip.putNextEntry(new ZipEntry(MARKER_ENTRY));
+                zip.write((profile.id + "\n").getBytes(StandardCharsets.UTF_8));
+                zip.closeEntry();
+
+                for (int i = 0; i < files.size(); i++) {
+                    zip.putNextEntry(new ZipEntry(rels.get(i)));
+                    try (InputStream in = new FileInputStream(files.get(i))) {
+                        remain -= copyStream(in, zip, remain, null);
+                    }
+                    zip.closeEntry();
+                    count++;
+                }
+                zip.finish();
+                zip.flush();
+                stagedFos.getFD().sync();
+            }
+            if (!stagedExport.isFile() || stagedExport.length() <= 0) {
+                throw new IOException("存档暂存备份生成失败");
+            }
+            OutputStream raw = c.getContentResolver().openOutputStream(target, "wt");
+            if (raw == null) throw new IOException("无法创建存档备份文件");
+            try (InputStream stagedIn = new BufferedInputStream(new FileInputStream(stagedExport), 131072);
+                 OutputStream out = new BufferedOutputStream(raw, 131072)) {
+                byte[] buf = new byte[65536];
+                for (int n; (n = stagedIn.read(buf)) != -1; ) {
+                    if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("导出已中断");
+                    out.write(buf, 0, n);
+                }
+                out.flush();
+            }
+            return count;
+        } finally {
+            deleteTree(stagedExport, 0);
+        }
+    }
+
+    private static final class StagedItem {
+        final String relPath;
+        final File stagedFile;
+        final long bytes;
+        final String sha256;
+
+        StagedItem(String relPath, File stagedFile, long bytes, String sha256) {
+            this.relPath = relPath;
+            this.stagedFile = stagedFile;
+            this.bytes = bytes;
+            this.sha256 = sha256;
+        }
+    }
+
+    /**
+     * Whole-archive transactional restore:
+     *   Pass 1: Stage & validate EVERY entry + manifest/marker into `.tx-stage` (zero writes to `userRoot`).
+     *   Pass 2: Assemble full post-restore snapshot `.tx-next` on same filesystem & fsync.
+     *   Pass 3: Write rollback journal + atomically swap `.tx-next` -> `userRoot`.
+     */
+    static String restore(Context c, DataProfile profile, Uri source, boolean overwriteExisting) throws IOException {
+        recoverPendingTransaction(c, profile);
+        File root = userRoot(c, profile);
+        File parent = root.getParentFile();
+        if (parent == null || (!parent.isDirectory() && !parent.mkdirs())) {
+            throw new IOException("存档父目录不可用");
+        }
+
+        long minFree = 32L * 1024 * 1024;
+        if (parent.getUsableSpace() > 0 && parent.getUsableSpace() < minFree) {
+            throw new IOException("存储空间不足，已取消存档恢复（现有存档未改动）");
+        }
+
+        String txId = UUID.randomUUID().toString();
+        File stageDir = new File(parent, ".tx-stage-" + profile.id + "-" + txId);
+        File nextDir = new File(parent, ".tx-next-" + profile.id + "-" + txId);
+        File prevDir = new File(parent, ".tx-prev-" + profile.id + "-" + txId);
+        if (!stageDir.mkdirs()) throw new IOException("无法创建隔离暂存目录");
+
+        boolean committed = false;
+        boolean preserveSnapshotsOnFailure = false;
+        try {
+            InputStream raw = c.getContentResolver().openInputStream(source);
+            if (raw == null) throw new IOException("无法读取存档备份文件");
+
+            long remain = LIMIT;
+            Set<String> seenLowerAliases = new HashSet<>();
+            Map<String, StagedItem> stagedPayload = new LinkedHashMap<>();
+            String manifestText = null;
+            String markerText = null;
+            int entryCount = 0;
+
+            String stageCanonPrefix = stageDir.getCanonicalPath() + File.separator;
+
+            try (ZipInputStream z = new ZipInputStream(new BufferedInputStream(raw, 131072))) {
+                for (ZipEntry e; (e = z.getNextEntry()) != null; z.closeEntry()) {
+                    if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("恢复已取消");
+                    String norm = Normalizer.normalize(e.getName().replace('\\', '/'), Normalizer.Form.NFC);
+                    if (e.isDirectory() || norm.endsWith("/")) continue;
+                    if (++entryCount > MAX_ENTRIES) {
+                        throw new IOException("备份条目数超过安全上限 (" + MAX_ENTRIES + ")");
+                    }
+                    String aliasKey = norm.toLowerCase(Locale.ROOT);
+                    if (!seenLowerAliases.add(aliasKey)) {
+                        throw new IOException("存档备份存在重复或大小写/NFC 别名冲突条目：" + norm);
+                    }
+                    if (norm.equals(MANIFEST_ENTRY)) {
+                        manifestText = DataProfile.readText(z, MAX_MANIFEST_UTF8_BYTES);
+                        continue;
+                    }
+                    if (norm.equals(MARKER_ENTRY) || norm.endsWith("-save-backup.txt")) {
+                        markerText = DataProfile.readText(z, 256);
+                        continue;
+                    }
+                    if (!profile.isAllowedSaveRelativePath(norm)) {
+                        throw new IOException("存档备份包含不允许的相对路径：" + norm);
+                    }
+
+                    File stagedFile = new File(stageDir, norm);
+                    File stagedParent = stagedFile.getParentFile();
+                    if (stagedParent != null && !stagedParent.isDirectory() && !stagedParent.mkdirs()) {
+                        throw new IOException("无法创建暂存子目录：" + norm);
+                    }
+                    if (!stagedFile.getCanonicalPath().startsWith(stageCanonPrefix)) {
+                        throw new IOException("非法路径越界：" + norm);
+                    }
+
+                    MessageDigest sha;
+                    try {
+                        sha = MessageDigest.getInstance("SHA-256");
+                    } catch (NoSuchAlgorithmException ex) {
+                        throw new IOException(ex);
+                    }
+                    long written;
+                    try (FileOutputStream out = new FileOutputStream(stagedFile)) {
+                        written = copyStream(z, out, remain, sha);
+                        out.getFD().sync();
+                    }
+                    remain -= written;
+                    stagedPayload.put(norm, new StagedItem(norm, stagedFile, written, hex(sha.digest())));
+                }
+            }
+
+            /* Mandatory identity & manifest verification BEFORE building or swapping target directory */
+            String expectedMarker = profile.id + "\n";
+            if (manifestText == null && markerText == null) {
+                throw new IOException("存档备份缺少身份清单 (" + MANIFEST_ENTRY + ")，已拒绝无身份备份包");
+            }
+            if (markerText != null && !expectedMarker.equals(markerText)) {
+                throw new IOException("存档备份身份不匹配（期望 " + profile.id + "）");
+            }
+            if (manifestText != null) {
+                try {
+                    JSONObject m = new JSONObject(manifestText);
+                    int ver = m.optInt("schema_version", 0);
+                    if (ver != SCHEMA_VERSION) {
+                        throw new IOException("不支持的存档清单版本 schema_version=" + ver);
+                    }
+                    String pid = m.getString("profile_id");
+                    if (!profile.id.equals(pid)) {
+                        throw new IOException("存档清单游戏 ID 不匹配（期望 " + profile.id + "，实际 " + pid + "）");
+                    }
+                    JSONArray mFiles = m.getJSONArray("files");
+                    if (mFiles.length() != stagedPayload.size()) {
+                        throw new IOException("存档清单文件数 (" + mFiles.length() + ") 与实际条目数 (" + stagedPayload.size() + ") 不一致");
+                    }
+                    Set<String> verifiedPaths = new HashSet<>();
+                    for (int i = 0; i < mFiles.length(); i++) {
+                        JSONObject row = mFiles.getJSONObject(i);
+                        String p = Normalizer.normalize(row.getString("path").replace('\\', '/'), Normalizer.Form.NFC);
+                        long expBytes = row.getLong("bytes");
+                        String expSha = row.getString("sha256").toLowerCase(Locale.ROOT);
+                        if (!verifiedPaths.add(p)) {
+                            throw new IOException("存档清单含重复路径：" + p);
+                        }
+                        StagedItem item = stagedPayload.get(p);
+                        if (item == null || item.bytes != expBytes || !item.sha256.equals(expSha)) {
+                            throw new IOException("存档内容摘要校验失败：" + p);
+                        }
+                    }
+                } catch (JSONException ex) {
+                    throw new IOException("存档备份清单损坏：" + ex.getMessage(), ex);
+                }
+            }
+            if (stagedPayload.isEmpty()) {
+                throw new IOException("存档备份中不包含任何有效存档文件");
+            }
+
+            long requiredSwapBytes = (LIMIT - remain) * 2L + 16L * 1024 * 1024;
+            if (parent.getUsableSpace() > 0 && parent.getUsableSpace() < requiredSwapBytes) {
+                throw new IOException("剩余空间不足以安全提交存档事务（原存档完好保留）");
+            }
+
+            /* Pass 2: Build full post-restore snapshot `.tx-next` */
+            if (!nextDir.mkdirs()) throw new IOException("无法创建新一代存档快照目录");
+            if (root.isDirectory()) {
+                copyTreeSynced(root, nextDir, 0);
+            }
+
+            int added = 0, overwritten = 0, skipped = 0;
+            String nextCanonPrefix = nextDir.getCanonicalPath() + File.separator;
+            for (StagedItem item : stagedPayload.values()) {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("恢复已取消");
+                File dst = new File(nextDir, item.relPath);
+                if (!dst.getCanonicalPath().startsWith(nextCanonPrefix)) {
+                    throw new IOException("非法目标路径：" + item.relPath);
+                }
+                boolean existed = dst.exists();
+                if (existed && !overwriteExisting) {
+                    skipped++;
+                    continue;
+                }
+                File dstParent = dst.getParentFile();
+                if (dstParent != null && !dstParent.isDirectory() && !dstParent.mkdirs()) {
+                    throw new IOException("无法创建存档子目录");
+                }
+                if (existed && !dst.delete()) {
+                    throw new IOException("无法更新暂存快照文件：" + item.relPath);
+                }
+                if (!item.stagedFile.renameTo(dst)) {
+                    try (FileInputStream in = new FileInputStream(item.stagedFile);
+                         FileOutputStream out = new FileOutputStream(dst)) {
+                        copyStream(in, out, LIMIT, null);
+                        out.getFD().sync();
+                    }
+                }
+                if (existed) overwritten++; else added++;
+            }
+
+            /* Pass 3: Journaled atomic directory swap */
+            File jf = journalFile(root, profile.id);
+            writeJournalSynced(jf, profile.id, txId, "PREPARED", prevDir, nextDir, stageDir);
+
+            boolean hadOldRoot = root.exists();
+            if (hadOldRoot && !root.renameTo(prevDir)) {
+                if (!jf.delete() && jf.exists()) {
+                    preserveSnapshotsOnFailure = true;
+                }
+                throw new IOException("无法锁定旧存档快照（原存档未改动）");
+            }
+            if (!nextDir.renameTo(root) || !root.isDirectory()) {
+                boolean rolledBack = !hadOldRoot || (prevDir.renameTo(root) && root.isDirectory());
+                if (!rolledBack) {
+                    preserveSnapshotsOnFailure = true;
+                    throw new IOException("存档快照切换失败且自动回滚受阻；已保留完整旧存档快照与事务日志，当前禁止写入直至恢复成功");
+                }
+                if (!jf.delete() && jf.exists()) {
+                    preserveSnapshotsOnFailure = true;
+                }
+                throw new IOException("存档快照原子切换失败，已自动回滚并确认原存档完好");
+            }
+
+            committed = true;
+            try {
+                writeJournalSynced(jf, profile.id, txId, "COMMITTED", prevDir, nextDir, stageDir);
+            } catch (IOException ignored) {
+                /* root is already live at target path */
+            }
+            boolean prevCleaned = !hadOldRoot || deleteTree(prevDir, 0);
+            deleteTree(stageDir, 0);
+            if (prevCleaned) {
+                jf.delete();
+            }
+            if (overwriteExisting) {
+                return "已事务恢复 " + added + " 个新档位，覆盖更新 " + overwritten + " 个已有档位。";
+            }
+            return "已安全合并 " + added + " 个空档位；保留跳过 " + skipped + " 个已有档位。";
+        } finally {
+            if (!preserveSnapshotsOnFailure) {
+                deleteTree(stageDir, 0);
+                if (!committed) {
+                    deleteTree(nextDir, 0);
+                }
+            }
+        }
+    }
+}

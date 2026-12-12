@@ -1,0 +1,1443 @@
+package __ANDROID_PACKAGE__;
+
+import android.content.Context;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.SystemClock;
+import android.provider.DocumentsContract;
+import android.util.AtomicFile;
+import android.util.Log;
+import org.json.JSONException;
+import org.json.JSONObject;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InterruptedIOException;
+import java.io.PushbackInputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.text.Normalizer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import java.util.zip.CRC32;
+import java.util.zip.DataFormatException;
+import java.util.zip.Inflater;
+import javax.crypto.Cipher;
+import javax.crypto.CipherInputStream;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+
+/**
+ * SAF folder & streaming encrypted `.pak` (AES-256-CTR v1) / `.zip` (ZIP64) importer.
+ *
+ * v2.1.1 hardening (T09):
+ *   1. Reads raw ZIP Local File Header bytes directly instead of relying on `ZipInputStream`
+ *      charset guessing: honors GPBF Bit 11 (UTF-8 EFS), verifies Info-ZIP `0x7075` Unicode Path
+ *      extra field CRC32, obeys explicit `profile.archiveEncoding`, and otherwise evaluates
+ *      candidate encodings (`UTF-8`, `Shift_JIS`, `GB18030`) against `profile.files` — requiring
+ *      a UNIQUE unambiguous match (fixing Shift_JIS `データ.bin` being misdecoded by GB18030).
+ *   2. Rejects ALL duplicate raw normalized entry names and duplicate/alias mapped target paths
+ *      immediately, matching Python `build_offline_pack.py` and iOS `GPArchive`.
+ */
+final class GameDataStore {
+    private static final String TAG = "GalportImport";
+    private static final int PACK_HEADER_BYTES = 24;
+    private static final long LFH_SIG = 0x04034b50L;
+    private static final long CDH_SIG = 0x02014b50L;
+    private static final long DD_SIG  = 0x08074b50L;
+
+    private final Context context;
+    private final DataProfile profile;
+    private final File root;
+    private final Map<String, DataProfile.Item> lowerIndex = new HashMap<>();
+    private final Set<String> wantedDirs = new HashSet<>();
+    private final AtomicBoolean cancelled;
+    private final Consumer<ImportProgress> progress;
+    private long copied, total;
+    private int fileIndex, fileCount;
+
+    GameDataStore(Context context, DataProfile profile, AtomicBoolean cancelled,
+                  Consumer<ImportProgress> progress) throws IOException {
+        this.context = context.getApplicationContext();
+        this.profile = profile;
+        this.cancelled = cancelled;
+        this.progress = progress;
+        for (DataProfile.Item item : profile.files.values()) {
+            lowerIndex.put(item.name.toLowerCase(Locale.ROOT), item);
+            int slash = item.name.indexOf('/');
+            while (slash > 0) {
+                wantedDirs.add(item.name.substring(0, slash).toLowerCase(Locale.ROOT));
+                slash = item.name.indexOf('/', slash + 1);
+            }
+        }
+        File external = context.getExternalFilesDir(null);
+        root = new File(external != null ? external : context.getFilesDir(), "game-generations");
+        if (!root.isDirectory() && !root.mkdirs()) throw new IOException("创建资源目录失败");
+    }
+
+    private InputStream unwrapEncryptedPackIfPresent(InputStream raw) throws IOException {
+        PushbackInputStream pb = new PushbackInputStream(new BufferedInputStream(raw, 262144), PACK_HEADER_BYTES);
+        byte[] hdr = new byte[PACK_HEADER_BYTES];
+        int got = 0;
+        while (got < PACK_HEADER_BYTES) {
+            int n = pb.read(hdr, got, PACK_HEADER_BYTES - got);
+            if (n < 0) break;
+            got += n;
+        }
+        if (got == PACK_HEADER_BYTES) {
+            try {
+                MessageDigest sha = MessageDigest.getInstance("SHA-256");
+                byte[] key32 = sha.digest(profile.packKeyMaterial.getBytes(StandardCharsets.UTF_8));
+                sha.reset();
+                sha.update(key32);
+                sha.update(profile.packTagDomain.getBytes(StandardCharsets.UTF_8));
+                sha.update(hdr, 0, 12);
+                byte[] tag = sha.digest();
+                int diff = 0;
+                for (int i = 0; i < 12; i++) diff |= (hdr[12 + i] ^ tag[i]) & 0xff;
+                if (diff == 0) {
+                    byte[] iv16 = new byte[16];
+                    System.arraycopy(hdr, 0, iv16, 0, 12);
+                    Cipher cipher = Cipher.getInstance("AES/CTR/NoPadding");
+                    cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key32, "AES"), new IvParameterSpec(iv16));
+                    return new CipherInputStream(pb, cipher);
+                }
+            } catch (GeneralSecurityException ex) {
+                throw new IOException("无法初始化加密离线包 (.pak) 解码器", ex);
+            }
+        }
+        if (got > 0) pb.unread(hdr, 0, got);
+        return pb;
+    }
+
+    private DataProfile.Item findItemIgnoreCase(String relPath) {
+        return lowerIndex.get(relPath.toLowerCase(Locale.ROOT));
+    }
+
+    private AtomicFile pointer() {
+        return new AtomicFile(new File(context.getFilesDir(), "active-game-" + profile.id + ".json"));
+    }
+
+    private JSONObject activePointer() throws IOException, JSONException {
+        return new JSONObject(new String(pointer().readFully(), StandardCharsets.UTF_8));
+    }
+
+    private static boolean ownedName(String name) {
+        return name.matches("generation-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+    }
+
+    File active() {
+        if (profile.files.isEmpty()) return null;
+        try {
+            JSONObject json = activePointer();
+            if (!profile.id.equals(json.getString("profile"))) return null;
+            String generation = json.getString("generation");
+            if (!ownedName(generation)) return null;
+            File dir = new File(root, generation).getCanonicalFile();
+            if (!root.getCanonicalFile().equals(dir.getParentFile()) || !new File(dir, "ready.json").isFile()) return null;
+            for (DataProfile.Item item : profile.files.values()) {
+                if (item.required && new File(dir, item.name).length() != item.bytes) return null;
+            }
+            return dir;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private void update(String phase, DataProfile.Item item, long bytes, boolean counted) {
+        progress.accept(new ImportProgress(phase, item == null ? null : item.name,
+            copied + (counted ? bytes : 0), total, bytes, item == null ? 0 : item.bytes, fileIndex, fileCount));
+    }
+
+    private void checkCancelled() throws IOException {
+        if (cancelled.get() || Thread.currentThread().isInterrupted()) {
+            throw new InterruptedIOException("导入已取消；原有资源与存档未改动");
+        }
+    }
+
+    private static void deleteOwned(File f, int depth) {
+        if (f == null || depth > 8 || !f.exists()) return;
+        File[] list = f.listFiles();
+        if (list != null) {
+            for (File child : list) deleteOwned(child, depth + 1);
+        }
+        f.delete();
+    }
+
+    private void prune(String keep, boolean pruneComplete) {
+        File[] entries = root.listFiles();
+        if (entries == null) return;
+        for (File dir : entries) {
+            if (ownedName(dir.getName()) && !dir.getName().equals(keep)) {
+                try {
+                    if (dir.getCanonicalFile().equals(new File(root.getCanonicalFile(), dir.getName()))
+                            && (pruneComplete || !new File(dir, "ready.json").exists())) {
+                        deleteOwned(dir, 0);
+                    }
+                } catch (IOException ignored) {
+                    Log.w(TAG, "Skipping inaccessible generation");
+                }
+            }
+        }
+    }
+
+    private void finishImport(File activeDir) {
+        prune(activeDir.getName(), true);
+    }
+
+    private File stage() throws IOException {
+        if (profile.files.isEmpty()) {
+            throw new IOException("尚未在 assets/" + profile.profileAsset + " 中配置游戏资源 SHA-256 清单");
+        }
+        checkCancelled();
+        update("检查剩余存储空间与上次残留文件", null, 0, false);
+        File active = active();
+        String held = null;
+        try {
+            held = activePointer().getString("generation");
+        } catch (Exception ignored) {}
+        prune(held, false);
+        long minBytes = Math.addExact(total, 256L * 1024 * 1024);
+        if (root.getUsableSpace() > 0 && root.getUsableSpace() < minBytes) {
+            throw new IOException("手机可用空间不足：本次导入需约 "
+                + ((minBytes + 1073741823L) / 1073741824L) + " GiB。"
+                + (active != null ? "当前已导入资源仍保留。" : ""));
+        }
+        File dir = new File(root, "generation-" + UUID.randomUUID());
+        if (!dir.mkdir()) throw new IOException("创建导入临时目录失败");
+        return dir;
+    }
+
+    // Same installed generation. Rehash the alternate entry on a worker before launching it:
+    // a prior import may have been made against an older manifest with identical file sizes.
+    static boolean originalReady(DataProfile profile, File dir, boolean verifyDigest) {
+        String name = profile.originalJaExe;
+        DataProfile.Item item = profile.files.get(name);
+        if (dir == null || item == null || item.bytes <= 0 || !DataProfile.validRelativePath(name)
+                || name.contains("/") || name.length() <= 4 || !name.toLowerCase(Locale.ROOT).endsWith(".exe")
+                || name.equalsIgnoreCase(profile.entryExe)) return false;
+        File file = new File(dir, name);
+        try {
+            if (!file.getCanonicalFile().equals(file) || !file.isFile() || file.length() != item.bytes) return false;
+            if (!verifyDigest) return true;
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            try (InputStream in = new FileInputStream(file)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    if (Thread.currentThread().isInterrupted()) return false;
+                    digest.update(buf, 0, n);
+                }
+            }
+            return hex(digest.digest()).equals(item.sha256);
+        } catch (IOException | NoSuchAlgorithmException ex) {
+            return false;
+        }
+    }
+
+    private static String hex(byte[] digest) {
+        char[] chars = "0123456789abcdef".toCharArray();
+        char[] out = new char[digest.length * 2];
+        int i = 0;
+        for (byte b : digest) {
+            out[i++] = chars[(b >>> 4) & 15];
+            out[i++] = chars[b & 15];
+        }
+        return new String(out);
+    }
+
+    private void copy(InputStream in, File dir, DataProfile.Item item, boolean counted) throws IOException {
+        File target = new File(dir, item.name);
+        File parent = target.getParentFile();
+        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+            throw new IOException("无法创建子目录：" + item.name);
+        }
+        File tmp = new File(dir, item.name + ".part");
+        MessageDigest sha;
+        try {
+            sha = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IOException(ex);
+        }
+        long count = 0, last = 0;
+        byte[] buf = new byte[262144];
+        update("复制并校验 SHA-256", item, 0, counted);
+        checkCancelled();
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            for (;;) {
+                checkCancelled();
+                int n = in.read(buf);
+                if (n == -1) break;
+                if (n == 0) continue;
+                count += n;
+                if (count > item.bytes) throw new IOException("文件大小超出预期（版本不匹配）：" + item.name);
+                sha.update(buf, 0, n);
+                out.write(buf, 0, n);
+                long now = SystemClock.elapsedRealtime();
+                if (now - last >= 180) {
+                    update("复制并校验 SHA-256", item, count, counted);
+                    last = now;
+                }
+            }
+            if (count != item.bytes || !hex(sha.digest()).equals(item.sha256)) {
+                throw new IOException("SHA-256 校验失败：" + item.name + "。请选择完整的《" + profile.displayName + "》目录或加密 .pak 离线包");
+            }
+            update("校验通过，正在同步落盘", item, count, counted);
+            out.getFD().sync();
+        }
+        checkCancelled();
+        if (!tmp.renameTo(target)) throw new IOException("资源提交失败：" + item.name);
+        if (counted) copied += count;
+    }
+
+    private File publish(File dir, Set<String> imported) throws IOException, JSONException {
+        for (DataProfile.Item item : profile.files.values()) {
+            if (item.required && !imported.contains(item.name)) {
+                throw new IOException("缺少必需资源文件：" + item.name);
+            }
+        }
+        update("所有文件已通过校验，正在切换生效目录", null, 0, false);
+        checkCancelled();
+        JSONObject state = new JSONObject().put("profile", profile.id).put("generation", dir.getName());
+        byte[] bytes = state.toString().getBytes(StandardCharsets.UTF_8);
+        try (FileOutputStream ready = new FileOutputStream(new File(dir, "ready.json"))) {
+            ready.write(bytes);
+            ready.getFD().sync();
+        }
+        AtomicFile active = pointer();
+        FileOutputStream stream = null;
+        try {
+            stream = active.startWrite();
+            stream.write(bytes);
+            stream.getFD().sync();
+            active.finishWrite(stream);
+        } catch (IOException ex) {
+            if (stream != null) active.failWrite(stream);
+            throw ex;
+        }
+        return dir;
+    }
+
+    private void scanSafDir(Uri tree, String docId, String prefix,
+                            Map<String, Uri> selected, Map<String, Long> sizes,
+                            List<String> topSubdirIds, int depth) throws IOException {
+        if (depth > 5) return;
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
+        String[] columns = {
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        try (Cursor rows = context.getContentResolver().query(children, columns, null, null, null)) {
+            if (rows == null) throw new IOException("文件选择器未返回目录内容");
+            while (rows.moveToNext()) {
+                checkCancelled();
+                String childId = rows.getString(0);
+                String display = rows.getString(1);
+                String mime = rows.getString(3);
+                if (display == null) continue;
+                display = Normalizer.normalize(display, Normalizer.Form.NFC);
+                String rel = prefix.isEmpty() ? display : (prefix + "/" + display);
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    if (wantedDirs.contains(rel.toLowerCase(Locale.ROOT))) {
+                        scanSafDir(tree, childId, rel, selected, sizes, null, depth + 1);
+                    } else if (prefix.isEmpty() && topSubdirIds != null) {
+                        topSubdirIds.add(childId);
+                    }
+                    continue;
+                }
+                DataProfile.Item item = findItemIgnoreCase(rel);
+                if (item != null) {
+                    if (selected.containsKey(item.name)) throw new IOException("同名文件冲突：" + item.name);
+                    selected.put(item.name, DocumentsContract.buildDocumentUriUsingTree(tree, childId));
+                    sizes.put(item.name, rows.isNull(2) ? -1L : rows.getLong(2));
+                }
+            }
+        }
+    }
+
+    File importTree(Uri tree) throws Exception {
+        update("正在扫描所选游戏文件夹", null, 0, false);
+        Map<String, Uri> selected = new LinkedHashMap<>();
+        Map<String, Long> sizes = new HashMap<>();
+        List<String> subdirs = new ArrayList<>();
+        scanSafDir(tree, DocumentsContract.getTreeDocumentId(tree), "", selected, sizes, subdirs, 0);
+
+        DataProfile.Item exeItem = findItemIgnoreCase(profile.entryExe);
+        String exeKey = exeItem != null ? exeItem.name : profile.entryExe;
+        if (!selected.containsKey(exeKey) && !subdirs.isEmpty()) {
+            for (String subId : subdirs) {
+                Map<String, Uri> candSelected = new LinkedHashMap<>();
+                Map<String, Long> candSizes = new HashMap<>();
+                scanSafDir(tree, subId, "", candSelected, candSizes, null, 0);
+                if (candSelected.containsKey(exeKey)) {
+                    selected = candSelected;
+                    sizes = candSizes;
+                    break;
+                }
+            }
+        }
+
+        for (DataProfile.Item item : profile.files.values()) {
+            if (!selected.containsKey(item.name)) {
+                if (item.required) {
+                    throw new IOException("缺少必需文件：" + item.name + "（请选择包含 " + profile.entryExe + " 的完整游戏目录）");
+                }
+                continue;
+            }
+            long size = sizes.get(item.name);
+            if (size >= 0 && size != item.bytes) throw new IOException("文件大小不匹配：" + item.name);
+            total = Math.addExact(total, item.bytes);
+        }
+        fileCount = selected.size();
+        File dir = stage();
+        boolean published = false;
+        try {
+            Set<String> imported = new HashSet<>();
+            for (DataProfile.Item item : profile.files.values()) {
+                if (!selected.containsKey(item.name)) continue;
+                fileIndex++;
+                update("正在读取文件", item, 0, true);
+                try (InputStream in = context.getContentResolver().openInputStream(selected.get(item.name))) {
+                    if (in == null) throw new IOException("文件无法读取：" + item.name);
+                    copy(in, dir, item, true);
+                }
+                imported.add(item.name);
+            }
+            File result = publish(dir, imported);
+            published = true;
+            finishImport(dir);
+            return result;
+        } finally {
+            if (!published) deleteOwned(dir, 0);
+        }
+    }
+
+    private static void inspectHeader(BufferedInputStream in) throws IOException {
+        in.mark(16);
+        byte[] hdr = new byte[8];
+        int n = 0;
+        while (n < hdr.length) {
+            int r = in.read(hdr, n, hdr.length - n);
+            if (r <= 0) break;
+            n += r;
+        }
+        in.reset();
+        if (n == 0) throw new IOException("所选离线包为空（0 字节）");
+        if (n >= 4 && hdr[0] == 'R' && hdr[1] == 'a' && hdr[2] == 'r' && hdr[3] == '!') {
+            throw new IOException("检测到 RAR 压缩包：请使用加密 .pak / ZIP64 离线包，或先解压后点「导入游戏文件夹」");
+        }
+        if (n >= 6 && hdr[0] == '7' && hdr[1] == 'z' && (hdr[2] & 0xFF) == 0xBC && (hdr[3] & 0xFF) == 0xAF) {
+            throw new IOException("检测到 7z 压缩包：请使用加密 .pak / ZIP64 离线包，或先解压后点「导入游戏文件夹」");
+        }
+        if (n >= 2 && hdr[0] == 'M' && hdr[1] == 'Z') {
+            throw new IOException("所选文件为 .exe/.dll 程序：请点击「导入游戏文件夹」选择整个目录");
+        }
+        if (n < 2 || hdr[0] != 'P' || hdr[1] != 'K') {
+            throw new IOException("所选文件不是当前游戏的加密离线包 (.pak) 或有效 ZIP64 数据包");
+        }
+    }
+
+    private DataProfile.Item resolveZipPath(String rawEntryName) {
+        String norm = Normalizer.normalize(rawEntryName.replace('\\', '/'), Normalizer.Form.NFC);
+        while (norm.startsWith("/")) norm = norm.substring(1);
+        if (norm.startsWith("__MACOSX/") || norm.endsWith("/.DS_Store") || norm.equals(".DS_Store")) return null;
+        if (norm.startsWith("game/")) norm = norm.substring(5);
+        DataProfile.Item direct = findItemIgnoreCase(norm);
+        if (direct != null) return direct;
+        int slash = norm.indexOf('/');
+        if (slash > 0 && slash + 1 < norm.length()) {
+            return findItemIgnoreCase(norm.substring(slash + 1));
+        }
+        return null;
+    }
+
+    /* ---- Raw ZIP Local File Header & Info-ZIP 0x7075 Unicode Path Reader (T09) ---- */
+    private static void readFully(InputStream in, byte[] b, int off, int len) throws IOException {
+        int got = 0;
+        while (got < len) {
+            int n = in.read(b, off + got, len - got);
+            if (n < 0) throw new EOFException("数据包文件被截断或未下载完整");
+            got += n;
+        }
+    }
+
+    private static void skipFully(InputStream in, long bytes) throws IOException {
+        byte[] discard = new byte[65536];
+        long rem = bytes;
+        while (rem > 0) {
+            int want = (int) Math.min(discard.length, rem);
+            int n = in.read(discard, 0, want);
+            if (n < 0) throw new EOFException("数据包条目流被截断");
+            rem -= n;
+        }
+    }
+
+    private static int u16le(byte[] b, int o) {
+        return (b[o] & 0xff) | ((b[o + 1] & 0xff) << 8);
+    }
+
+    private static long u32le(byte[] b, int o) {
+        return ((long) b[o] & 0xffL)
+             | (((long) b[o + 1] & 0xffL) << 8)
+             | (((long) b[o + 2] & 0xffL) << 16)
+             | (((long) b[o + 3] & 0xffL) << 24);
+    }
+
+    private static long u64le(byte[] b, int o) {
+        return u32le(b, o) | (u32le(b, o + 4) << 32);
+    }
+
+    private static String strictDecode(byte[] raw, Charset cs) throws CharacterCodingException {
+        return cs.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(raw))
+            .toString();
+    }
+
+    /** Extract verified UTF-8 path from Info-ZIP `0x7075` Unicode Path Extra Field if present. */
+    private static String extractInfoZipUnicodePath(byte[] rawName, byte[] extra) {
+        if (extra == null || extra.length < 9) return null;
+        CRC32 crc = new CRC32();
+        crc.update(rawName);
+        long wantCrc = crc.getValue();
+        int pos = 0;
+        while (pos + 4 <= extra.length) {
+            int id = u16le(extra, pos);
+            int sz = u16le(extra, pos + 2);
+            pos += 4;
+            if (pos + sz > extra.length) break;
+            if (id == 0x7075 && sz >= 5 && extra[pos] == 1) {
+                long fieldCrc = u32le(extra, pos + 1);
+                if (fieldCrc == wantCrc) {
+                    try {
+                        return strictDecode(java.util.Arrays.copyOfRange(extra, pos + 5, pos + sz), StandardCharsets.UTF_8);
+                    } catch (CharacterCodingException ignored) {
+                        return null;
+                    }
+                }
+            }
+            pos += sz;
+        }
+        return null;
+    }
+
+    private static final class RawHeaderName {
+        final int flags;
+        final byte[] rawName;
+        final String unicodeExtra;
+
+        RawHeaderName(int flags, byte[] rawName, String unicodeExtra) {
+            this.flags = flags;
+            this.rawName = rawName;
+            this.unicodeExtra = unicodeExtra;
+        }
+
+        String decodeWith(Charset legacyCs) throws CharacterCodingException {
+            if (unicodeExtra != null) return unicodeExtra;
+            if ((flags & 0x0800) != 0) return strictDecode(rawName, StandardCharsets.UTF_8);
+            return strictDecode(rawName, legacyCs);
+        }
+    }
+
+    private static final class BoundedCrcInputStream extends InputStream {
+        private final InputStream base;
+        private long rem;
+        private final CRC32 crc;
+        private final long expectedSize;
+        private final long expectedCrc;
+        private final boolean verifyImmediately;
+        private boolean finished;
+
+        BoundedCrcInputStream(InputStream base, long size, long expectedCrc, boolean computeCrc, boolean verifyImmediately) {
+            this.base = base;
+            this.rem = size;
+            this.expectedSize = size;
+            this.crc = computeCrc ? new CRC32() : null;
+            this.expectedCrc = expectedCrc;
+            this.verifyImmediately = verifyImmediately;
+        }
+
+        @Override public int read() throws IOException {
+            byte[] one = new byte[1];
+            int n = read(one, 0, 1);
+            return n < 0 ? -1 : (one[0] & 0xff);
+        }
+
+        @Override public int read(byte[] b, int off, int len) throws IOException {
+            if (rem <= 0) {
+                verifyEnd();
+                return -1;
+            }
+            int want = (int) Math.min(len, rem);
+            int n = base.read(b, off, want);
+            if (n < 0) throw new EOFException("ZIP 条目数据提前结束");
+            rem -= n;
+            if (crc != null && n > 0) crc.update(b, off, n);
+            if (rem == 0) verifyEnd();
+            return n;
+        }
+
+        void drainRemaining() throws IOException {
+            byte[] buf = new byte[65536];
+            while (rem > 0) {
+                if (read(buf, 0, buf.length) < 0) break;
+            }
+            verifyEnd();
+        }
+
+        long actualBytesRead() {
+            return expectedSize - rem;
+        }
+
+        long actualCrc() {
+            return crc != null ? crc.getValue() : 0L;
+        }
+
+        private void verifyEnd() throws IOException {
+            if (!finished) {
+                finished = true;
+                if (verifyImmediately && crc != null && crc.getValue() != expectedCrc) {
+                    throw new IOException("ZIP 条目 CRC32 校验失败（压缩包损坏）");
+                }
+            }
+        }
+    }
+
+    private static final class InflateCrcInputStream extends InputStream {
+        private static final long MAX_UNCOMP_ENTRY_BYTES = 16L * 1024 * 1024 * 1024;
+        private final InputStream compressed;
+        private final PushbackInputStream pushbackTarget;
+        private final Inflater inflater = new Inflater(true);
+        private final byte[] inBuf = new byte[65536];
+        private final CRC32 crc = new CRC32();
+        private final long expectedUncomp;
+        private final long expectedCrc;
+        private final boolean verifyExpectedAtEof;
+        private int lastFeedLen;
+        private long produced;
+        private long compressedConsumed;
+        private boolean eof;
+
+        InflateCrcInputStream(InputStream compressed, PushbackInputStream pushbackTarget,
+                              long expectedUncomp, long expectedCrc, boolean verifyExpectedAtEof) {
+            this.compressed = compressed;
+            this.pushbackTarget = pushbackTarget;
+            this.expectedUncomp = expectedUncomp;
+            this.expectedCrc = expectedCrc;
+            this.verifyExpectedAtEof = verifyExpectedAtEof;
+        }
+
+        @Override public int read() throws IOException {
+            byte[] one = new byte[1];
+            int n = read(one, 0, 1);
+            return n < 0 ? -1 : (one[0] & 0xff);
+        }
+
+        @Override public int read(byte[] b, int off, int len) throws IOException {
+            if (eof) return -1;
+            if (len == 0) return 0;
+            try {
+                for (;;) {
+                    int n = inflater.inflate(b, off, len);
+                    if (n > 0) {
+                        produced += n;
+                        if (produced > MAX_UNCOMP_ENTRY_BYTES) {
+                            throw new IOException("ZIP 单条目解压大小超过 16 GiB 安全上限");
+                        }
+                        crc.update(b, off, n);
+                        return n;
+                    }
+                    if (inflater.needsDictionary()) {
+                        throw new IOException("不支持使用预设字典的 ZIP Deflate 条目");
+                    }
+                    if (inflater.finished()) {
+                        eof = true;
+                        int rem = inflater.getRemaining();
+                        compressedConsumed = inflater.getBytesRead();
+                        inflater.end();
+                        if (pushbackTarget != null && rem > 0) {
+                            pushbackTarget.unread(inBuf, lastFeedLen - rem, rem);
+                        }
+                        if (verifyExpectedAtEof) {
+                            if (expectedUncomp >= 0 && produced != expectedUncomp) {
+                                throw new IOException("ZIP 解压长度不匹配");
+                            }
+                            if (crc.getValue() != expectedCrc) {
+                                throw new IOException("ZIP 条目 CRC32 校验失败（压缩包损坏）");
+                            }
+                        }
+                        return -1;
+                    }
+                    if (inflater.needsInput()) {
+                        int r = compressed.read(inBuf, 0, inBuf.length);
+                        if (r < 0) throw new EOFException("Deflate 流意外截断");
+                        if (r > 0) {
+                            lastFeedLen = r;
+                            inflater.setInput(inBuf, 0, r);
+                        }
+                    }
+                }
+            } catch (DataFormatException ex) {
+                inflater.end();
+                throw new IOException("ZIP Deflate 数据损坏", ex);
+            } catch (IOException | RuntimeException ex) {
+                inflater.end();
+                throw ex;
+            }
+        }
+
+        void drainAndClose() throws IOException {
+            byte[] buf = new byte[65536];
+            while (!eof && read(buf, 0, buf.length) >= 0) {}
+            inflater.end();
+        }
+
+        long actualCrc() {
+            return crc.getValue();
+        }
+
+        long actualCompressedBytes() {
+            return compressedConsumed;
+        }
+
+        long actualUncompressedBytes() {
+            return produced;
+        }
+    }
+
+    private static final class CountingPushbackInputStream extends PushbackInputStream {
+        private long position;
+
+        CountingPushbackInputStream(InputStream in, int size) {
+            super(in, size);
+        }
+
+        long position() {
+            return position;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = super.read();
+            if (b >= 0) position++;
+            return b;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            int n = super.read(b, off, len);
+            if (n > 0) position += n;
+            return n;
+        }
+
+        @Override
+        public void unread(int b) throws IOException {
+            super.unread(b);
+            position--;
+        }
+
+        @Override
+        public void unread(byte[] b, int off, int len) throws IOException {
+            super.unread(b, off, len);
+            position -= len;
+        }
+
+        @Override
+        public void unread(byte[] b) throws IOException {
+            unread(b, 0, b.length);
+        }
+
+        @Override
+        public long skip(long n) throws IOException {
+            long s = super.skip(n);
+            if (s > 0) position += s;
+            return s;
+        }
+    }
+
+    private static final class VerifiedEntryDigest {
+        final long lfhOffset;
+        final long entryEndOffset;
+        final int method;
+        final RawHeaderName rawName;
+        final long crc32;
+        final long compBytes;
+        final long uncompBytes;
+
+        VerifiedEntryDigest(long lfhOffset, long entryEndOffset, int method,
+                            RawHeaderName rawName, long crc32, long compBytes, long uncompBytes) {
+            this.lfhOffset = lfhOffset;
+            this.entryEndOffset = entryEndOffset;
+            this.method = method;
+            this.rawName = rawName;
+            this.crc32 = crc32;
+            this.compBytes = compBytes;
+            this.uncompBytes = uncompBytes;
+        }
+    }
+
+    private static final class ParsedLfh {
+        final long lfhOffset;
+        final int flags, method;
+        final long crc32, compSize, uncompSize;
+        final boolean hasDataDescriptor, zip64Descriptor;
+        final RawHeaderName rawName;
+
+        ParsedLfh(long lfhOffset, int flags, int method, long crc32, long compSize, long uncompSize,
+                  boolean hasDataDescriptor, boolean zip64Descriptor, RawHeaderName rawName) {
+            this.lfhOffset = lfhOffset;
+            this.flags = flags;
+            this.method = method;
+            this.crc32 = crc32;
+            this.compSize = compSize;
+            this.uncompSize = uncompSize;
+            this.hasDataDescriptor = hasDataDescriptor;
+            this.zip64Descriptor = zip64Descriptor;
+            this.rawName = rawName;
+        }
+    }
+
+    private static ParsedLfh readNextLfh(CountingPushbackInputStream in) throws IOException {
+        long lfhOffset = in.position();
+        byte[] sigBuf = new byte[4];
+        int got = 0;
+        while (got < 4) {
+            int n = in.read(sigBuf, got, 4 - got);
+            if (n < 0) {
+                if (got == 0) return null;
+                throw new EOFException("ZIP 头部截断");
+            }
+            got += n;
+        }
+        long sig = u32le(sigBuf, 0);
+        if (sig == CDH_SIG || sig == 0x06054b50L || sig == 0x06064b50L) {
+            in.unread(sigBuf, 0, 4);
+            return null; /* Reached Central Directory / EOCD cleanly; preserve signature for CDH verifier */
+        }
+        if (sig != LFH_SIG) {
+            throw new IOException(String.format(Locale.ROOT, "无效的 ZIP 条目签名: 0x%08x", sig));
+        }
+
+        byte[] fixed = new byte[26];
+        readFully(in, fixed, 0, 26);
+        int flags = u16le(fixed, 2);
+        if ((flags & 0x0001) != 0) {
+            throw new IOException("不支持传统密码加密的 ZIP；请使用 build_offline_pack.py 生成的 .pak 或解压目录");
+        }
+        int method = u16le(fixed, 4);
+        long crc = u32le(fixed, 10);
+        long comp = u32le(fixed, 14);
+        long uncomp = u32le(fixed, 18);
+        int nameLen = u16le(fixed, 22);
+        int extraLen = u16le(fixed, 24);
+        if (nameLen <= 0 || nameLen > 4096) throw new IOException("ZIP 文件名长度异常");
+
+        byte[] rawName = new byte[nameLen];
+        readFully(in, rawName, 0, nameLen);
+        byte[] extra = extraLen > 0 ? new byte[extraLen] : null;
+        if (extra != null) readFully(in, extra, 0, extraLen);
+
+        boolean zip64 = false;
+        if (extra != null && (comp == 0xffffffffL || uncomp == 0xffffffffL)) {
+            int pos = 0;
+            while (pos + 4 <= extra.length) {
+                int id = u16le(extra, pos);
+                int sz = u16le(extra, pos + 2);
+                pos += 4;
+                if (pos + sz > extra.length) break;
+                if (id == 0x0001) {
+                    zip64 = true;
+                    int off = pos;
+                    if (uncomp == 0xffffffffL) {
+                        if (off + 8 > pos + sz) throw new EOFException("ZIP64 LFH 原始大小字段截断");
+                        uncomp = u64le(extra, off);
+                        off += 8;
+                    }
+                    if (comp == 0xffffffffL) {
+                        if (off + 8 > pos + sz) throw new EOFException("ZIP64 LFH 压缩大小字段截断");
+                        comp = u64le(extra, off);
+                        off += 8;
+                    }
+                    break;
+                }
+                pos += sz;
+            }
+        }
+        boolean hasDd = (flags & 0x0008) != 0;
+        if (hasDd && comp == 0 && method == 0) {
+            throw new IOException("不支持未知长度且带 Data Descriptor 的 STORED 条目；请使用标准打包器生成的离线包");
+        }
+        String up = extractInfoZipUnicodePath(rawName, extra);
+        return new ParsedLfh(lfhOffset, flags, method, crc, comp, uncomp, hasDd, zip64, new RawHeaderName(flags, rawName, up));
+    }
+
+    private static boolean isZipRecordSig(long sig) {
+        return sig == LFH_SIG || sig == CDH_SIG || sig == 0x06054b50L || sig == 0x06064b50L;
+    }
+
+    /**
+     * Unified entry boundary & Data Descriptor verifier shared by BOTH auto-charset pre-scan and formal import (T02).
+     * Supports optional 0x08074b50 descriptor signature, 32-bit and ZIP64 descriptor sizes, and strict CRC32/size checks.
+     */
+    private static VerifiedEntryDigest consumeAndVerifyEntryBoundary(
+            CountingPushbackInputStream in, ParsedLfh lfh,
+            long actualCrc, long actualComp, long actualUncomp) throws IOException {
+        if (!lfh.hasDataDescriptor) {
+            if (actualCrc != lfh.crc32) {
+                throw new IOException("ZIP 条目 CRC32 校验失败（压缩包损坏）");
+            }
+            if (actualComp != lfh.compSize || actualUncomp != lfh.uncompSize) {
+                throw new IOException("ZIP 条目压缩/解压长度与头部声明不一致");
+            }
+            return new VerifiedEntryDigest(
+                lfh.lfhOffset, in.position(), lfh.method, lfh.rawName, actualCrc, actualComp, actualUncomp);
+        }
+
+        byte[] peek = new byte[28];
+        int got = 0;
+        while (got < peek.length) {
+            int n = in.read(peek, got, peek.length - got);
+            if (n < 0) break;
+            got += n;
+        }
+        if (got < 12) {
+            throw new EOFException("ZIP Data Descriptor 截断");
+        }
+        int off = (u32le(peek, 0) == DD_SIG) ? 4 : 0;
+        if (got < off + 12) {
+            throw new EOFException("ZIP Data Descriptor 字段不完整");
+        }
+        long ddCrc = u32le(peek, off);
+
+        boolean useZip64 = lfh.zip64Descriptor || actualComp > 0xffffffffL || actualUncomp > 0xffffffffL;
+        if (!useZip64 && got >= off + 24) {
+            long nextAfter32 = u32le(peek, off + 12);
+            long nextAfter64 = u32le(peek, off + 20);
+            if (!isZipRecordSig(nextAfter32) && isZipRecordSig(nextAfter64)
+                    && u64le(peek, off + 4) == actualComp && u64le(peek, off + 12) == actualUncomp) {
+                useZip64 = true;
+            }
+        }
+
+        long ddComp, ddUncomp;
+        int consumed;
+        if (useZip64) {
+            if (got < off + 20) throw new EOFException("ZIP64 Data Descriptor 截断");
+            ddComp = u64le(peek, off + 4);
+            ddUncomp = u64le(peek, off + 12);
+            consumed = off + 20;
+        } else {
+            ddComp = u32le(peek, off + 4);
+            ddUncomp = u32le(peek, off + 8);
+            consumed = off + 12;
+        }
+        if (got > consumed) {
+            in.unread(peek, consumed, got - consumed);
+        }
+
+        if (ddCrc != actualCrc || (lfh.crc32 != 0 && lfh.crc32 != actualCrc)) {
+            throw new IOException("ZIP Data Descriptor CRC32 校验失败");
+        }
+        if (ddComp != actualComp) {
+            throw new IOException("ZIP Data Descriptor 压缩长度不匹配（期望 " + ddComp + "，实际 " + actualComp + "）");
+        }
+        if (ddUncomp != actualUncomp) {
+            throw new IOException("ZIP Data Descriptor 解压长度不匹配（期望 " + ddUncomp + "，实际 " + actualUncomp + "）");
+        }
+        if (lfh.compSize != 0 && lfh.compSize != actualComp) {
+            throw new IOException("ZIP LFH 压缩长度与实际不一致");
+        }
+        if (lfh.uncompSize != 0 && lfh.uncompSize != actualUncomp) {
+            throw new IOException("ZIP LFH 解压长度与实际不一致");
+        }
+        return new VerifiedEntryDigest(
+            lfh.lfhOffset, in.position(), lfh.method, lfh.rawName, actualCrc, actualComp, actualUncomp);
+    }
+
+    private static final long ZIP64_EOCD_SIG = 0x06064b50L;
+    private static final long ZIP64_LOCATOR_SIG = 0x07064b50L;
+    private static final long EOCD_SIG = 0x06054b50L;
+
+    /**
+     * Cross-verify Central Directory Headers (0x02014b50) by LFH relative offset (PKWARE APPNOTE 4.4.1.3)
+     * and consume/verify the complete ZIP64 EOCD + Locator + 22-byte EOCD tail (APPNOTE 4.3.1, 4.3.14-4.3.16).
+     */
+    private static void verifyCentralDirectoryTail(
+            CountingPushbackInputStream in, List<VerifiedEntryDigest> entries) throws IOException {
+        long cdStartOffset = in.position();
+        Map<Long, VerifiedEntryDigest> byOffset = new HashMap<>(entries.size() * 2 + 1);
+        for (VerifiedEntryDigest entry : entries) {
+            if (entry.lfhOffset < 0 || entry.lfhOffset >= cdStartOffset || entry.entryEndOffset > cdStartOffset) {
+                throw new IOException("ZIP 本地文件头偏移越界: " + entry.lfhOffset);
+            }
+            if (byOffset.put(entry.lfhOffset, entry) != null) {
+                throw new IOException("ZIP 本地文件头偏移重复: " + entry.lfhOffset);
+            }
+        }
+
+        Set<Long> matchedOffsets = new HashSet<>(entries.size() * 2 + 1);
+        int cdCount = 0;
+        byte[] sigBuf = new byte[4];
+        long sig;
+        for (;;) {
+            readFully(in, sigBuf, 0, 4);
+            sig = u32le(sigBuf, 0);
+            if (sig == ZIP64_EOCD_SIG || sig == EOCD_SIG) {
+                break;
+            }
+            if (sig != CDH_SIG) {
+                throw new IOException(String.format(Locale.ROOT, "ZIP 中央目录签名损坏: 0x%08x", sig));
+            }
+            if (cdCount >= entries.size()) {
+                throw new IOException("ZIP 中央目录条目数多于实际数据条目数");
+            }
+            byte[] fixed = new byte[42];
+            readFully(in, fixed, 0, 42);
+            int cdMethod = u16le(fixed, 6);
+            long cdCrc = u32le(fixed, 12);
+            long cdComp = u32le(fixed, 16);
+            long cdUncomp = u32le(fixed, 20);
+            int nameLen = u16le(fixed, 24);
+            int extraLen = u16le(fixed, 26);
+            int commentLen = u16le(fixed, 28);
+            long diskStart = u16le(fixed, 30);
+            long cdLfhOffset = u32le(fixed, 38);
+            if (nameLen <= 0 || nameLen > 4096) {
+                throw new IOException("ZIP 中央目录文件名长度异常");
+            }
+            byte[] cdName = new byte[nameLen];
+            readFully(in, cdName, 0, nameLen);
+            byte[] extra = extraLen > 0 ? new byte[extraLen] : null;
+            if (extra != null) readFully(in, extra, 0, extraLen);
+            if (commentLen > 0) skipFully(in, commentLen);
+
+            boolean needUncomp64 = (cdUncomp == 0xffffffffL);
+            boolean needComp64 = (cdComp == 0xffffffffL);
+            boolean needOff64 = (cdLfhOffset == 0xffffffffL);
+            boolean needDisk64 = (diskStart == 0xffffL);
+            if (needUncomp64 || needComp64 || needOff64 || needDisk64) {
+                boolean parsedZ64 = false;
+                if (extra != null) {
+                    int pos = 0;
+                    while (pos + 4 <= extra.length) {
+                        int id = u16le(extra, pos);
+                        int sz = u16le(extra, pos + 2);
+                        pos += 4;
+                        if (pos + sz > extra.length) {
+                            throw new IOException("ZIP 中央目录扩展字段越界");
+                        }
+                        if (id == 0x0001) {
+                            int off = pos;
+                            int end = pos + sz;
+                            if (needUncomp64) {
+                                if (off + 8 > end) throw new EOFException("ZIP64 中央目录解压大小截断");
+                                cdUncomp = u64le(extra, off);
+                                off += 8;
+                            }
+                            if (needComp64) {
+                                if (off + 8 > end) throw new EOFException("ZIP64 中央目录压缩大小截断");
+                                cdComp = u64le(extra, off);
+                                off += 8;
+                            }
+                            if (needOff64) {
+                                if (off + 8 > end) throw new EOFException("ZIP64 中央目录本地头偏移截断");
+                                cdLfhOffset = u64le(extra, off);
+                                off += 8;
+                            }
+                            if (needDisk64) {
+                                if (off + 4 > end) throw new EOFException("ZIP64 中央目录分卷号截断");
+                                diskStart = u32le(extra, off);
+                            }
+                            parsedZ64 = true;
+                            break;
+                        }
+                        pos += sz;
+                    }
+                }
+                if (!parsedZ64) {
+                    throw new IOException("ZIP 中央目录声明了 ZIP64 哨兵值但缺少 0x0001 扩展字段");
+                }
+            }
+
+            if (diskStart != 0L) {
+                throw new IOException("不支持分卷 ZIP 压缩包 (disk=" + diskStart + ")");
+            }
+            if (cdLfhOffset < 0 || cdLfhOffset >= cdStartOffset) {
+                throw new IOException("ZIP 中央目录本地头相对偏移越界: " + cdLfhOffset);
+            }
+            if (!matchedOffsets.add(cdLfhOffset)) {
+                throw new IOException("ZIP 中央目录重复引用同一本地文件头偏移: " + cdLfhOffset);
+            }
+
+            VerifiedEntryDigest got = byOffset.get(cdLfhOffset);
+            if (got == null) {
+                throw new IOException("ZIP 中央目录本地头偏移未匹配任何数据条目: " + cdLfhOffset);
+            }
+            if (!Arrays.equals(cdName, got.rawName.rawName)) {
+                throw new IOException("ZIP 中央目录文件名与对应本地文件头不一致 (offset=" + cdLfhOffset + ")");
+            }
+            String cdUnicode = extractInfoZipUnicodePath(cdName, extra);
+            if (cdUnicode != null && got.rawName.unicodeExtra != null && !cdUnicode.equals(got.rawName.unicodeExtra)) {
+                throw new IOException("ZIP 中央目录 0x7075 Unicode 路径与本地文件头不一致");
+            }
+            if (cdMethod != got.method || cdCrc != got.crc32 || cdComp != got.compBytes || cdUncomp != got.uncompBytes) {
+                throw new IOException("ZIP 中央目录方法/CRC32/大小与实际解压结果不一致 (offset=" + cdLfhOffset + ")");
+            }
+            cdCount++;
+        }
+
+        if (cdCount != entries.size() || matchedOffsets.size() != entries.size()) {
+            throw new IOException("ZIP 中央目录条目数 (" + cdCount + ") 与实际数据条目数 (" + entries.size() + ") 不一致");
+        }
+
+        long tailRecordOffset = in.position() - 4;
+        long actualCdByteLen = tailRecordOffset - cdStartOffset;
+        boolean sawZip64Eocd = false;
+
+        if (sig == ZIP64_EOCD_SIG) {
+            long zip64EocdOffset = tailRecordOffset;
+            byte[] z64Hdr = new byte[52]; /* 8-byte record size + 44-byte fixed ZIP64 EOCD body */
+            readFully(in, z64Hdr, 0, 52);
+            long z64Size = u64le(z64Hdr, 0);
+            if (z64Size < 44L || z64Size > 16L * 1024L * 1024L) {
+                throw new IOException("ZIP64 EOCD 记录长度异常: " + z64Size);
+            }
+            long z64Disk = u32le(z64Hdr, 12);
+            long z64CdDisk = u32le(z64Hdr, 16);
+            long z64DiskEntries = u64le(z64Hdr, 20);
+            long z64TotalEntries = u64le(z64Hdr, 28);
+            long z64CdSize = u64le(z64Hdr, 36);
+            long z64CdOffset = u64le(z64Hdr, 44);
+            if (z64Size > 44L) {
+                skipFully(in, z64Size - 44L);
+            }
+            if (z64Disk != 0L || z64CdDisk != 0L) {
+                throw new IOException("不支持分卷 ZIP64 压缩包");
+            }
+            if (z64DiskEntries != entries.size() || z64TotalEntries != entries.size()) {
+                throw new IOException("ZIP64 EOCD 条目数与实际条目数不一致");
+            }
+            if (z64CdSize != actualCdByteLen || z64CdOffset != cdStartOffset) {
+                throw new IOException("ZIP64 EOCD 中央目录大小或起始偏移不匹配");
+            }
+
+            byte[] locBuf = new byte[20];
+            readFully(in, locBuf, 0, 20);
+            if (u32le(locBuf, 0) != ZIP64_LOCATOR_SIG) {
+                throw new IOException("缺少有效的 ZIP64 EOCD Locator (0x07064b50)");
+            }
+            long locDisk = u32le(locBuf, 4);
+            long locZ64Offset = u64le(locBuf, 8);
+            long locTotalDisks = u32le(locBuf, 16);
+            if (locDisk != 0L || locTotalDisks > 1L || locZ64Offset != zip64EocdOffset) {
+                throw new IOException("ZIP64 EOCD Locator 偏移或分卷字段不匹配");
+            }
+
+            readFully(in, sigBuf, 0, 4);
+            sig = u32le(sigBuf, 0);
+            if (sig != EOCD_SIG) {
+                throw new IOException("ZIP64 EOCD Locator 之后缺少标准 EOCD (0x06054b50)");
+            }
+            sawZip64Eocd = true;
+        }
+
+        /* Parse and verify complete 22-byte EOCD (4-byte sig already read + 18-byte fixed body + comment) */
+        byte[] eocd = new byte[18];
+        readFully(in, eocd, 0, 18);
+        int eocdDisk = u16le(eocd, 0);
+        int eocdCdDisk = u16le(eocd, 2);
+        int eocdDiskEntries = u16le(eocd, 4);
+        int eocdTotalEntries = u16le(eocd, 6);
+        long eocdCdSize = u32le(eocd, 8);
+        long eocdCdOffset = u32le(eocd, 12);
+        int eocdCommentLen = u16le(eocd, 16);
+
+        if (!sawZip64Eocd) {
+            if (eocdDisk == 0xffff || eocdCdDisk == 0xffff
+                    || eocdDiskEntries == 0xffff || eocdTotalEntries == 0xffff
+                    || eocdCdSize == 0xffffffffL || eocdCdOffset == 0xffffffffL) {
+                throw new IOException("ZIP EOCD 包含 ZIP64 哨兵值但缺少 ZIP64 尾记录");
+            }
+            if (eocdDisk != 0 || eocdCdDisk != 0) {
+                throw new IOException("不支持分卷 ZIP 压缩包");
+            }
+            if (eocdDiskEntries != entries.size() || eocdTotalEntries != entries.size()) {
+                throw new IOException("ZIP EOCD 条目计数与实际不一致");
+            }
+            if (eocdCdSize != actualCdByteLen || eocdCdOffset != cdStartOffset) {
+                throw new IOException("ZIP EOCD 中央目录长度或偏移与实际不匹配");
+            }
+        } else {
+            if ((eocdDisk != 0 && eocdDisk != 0xffff) || (eocdCdDisk != 0 && eocdCdDisk != 0xffff)) {
+                throw new IOException("不支持分卷 ZIP 压缩包");
+            }
+            if ((eocdDiskEntries != 0xffff && eocdDiskEntries != entries.size())
+                    || (eocdTotalEntries != 0xffff && eocdTotalEntries != entries.size())) {
+                throw new IOException("ZIP EOCD 条目计数与 ZIP64 记录不一致");
+            }
+            if ((eocdCdSize != 0xffffffffL && eocdCdSize != actualCdByteLen)
+                    || (eocdCdOffset != 0xffffffffL && eocdCdOffset != cdStartOffset)) {
+                throw new IOException("ZIP EOCD 中央目录长度或偏移与 ZIP64 记录不一致");
+            }
+        }
+
+        if (eocdCommentLen > 0) {
+            skipFully(in, eocdCommentLen);
+        }
+        if (in.read() != -1) {
+            throw new IOException("ZIP EOCD 结束记录之后存在未预期的附加字节");
+        }
+    }
+
+    private static final int PUSHBACK_ZIP_BUF = 65600;
+
+    /** Pre-scan raw entry names using the exact same verified ZIP boundary/descriptor/CDH contract as formal import. */
+    private Charset resolveArchiveCharset(Uri uri) throws IOException {
+        String explicit = profile.archiveEncoding;
+        if (!explicit.isEmpty() && !explicit.equals("auto")) {
+            if (explicit.equals("utf-8") || explicit.equals("utf8")) return StandardCharsets.UTF_8;
+            if (explicit.equals("shift_jis") || explicit.equals("sjis") || explicit.equals("cp932"))
+                return Charset.forName("Shift_JIS");
+            if (explicit.equals("gb18030") || explicit.equals("gbk") || explicit.equals("cp936"))
+                return Charset.isSupported("GB18030") ? Charset.forName("GB18030") : Charset.forName("GBK");
+            return Charset.forName(profile.archiveEncoding);
+        }
+
+        List<RawHeaderName> names = new ArrayList<>();
+        List<VerifiedEntryDigest> verified = new ArrayList<>();
+        boolean anyNeedsLegacy = false;
+        InputStream raw = context.getContentResolver().openInputStream(uri);
+        if (raw == null) throw new IOException("离线数据包无法读取");
+        try (BufferedInputStream buffered = new BufferedInputStream(unwrapEncryptedPackIfPresent(raw), 262144)) {
+            inspectHeader(buffered);
+            CountingPushbackInputStream pb = new CountingPushbackInputStream(buffered, PUSHBACK_ZIP_BUF);
+            for (;;) {
+                checkCancelled();
+                ParsedLfh lfh = readNextLfh(pb);
+                if (lfh == null) break;
+                if (lfh.method != 0 && lfh.method != 8) {
+                    throw new IOException("不支持的 ZIP 压缩算法 (method=" + lfh.method + ")");
+                }
+                names.add(lfh.rawName);
+                if (lfh.rawName.unicodeExtra == null && (lfh.rawName.flags & 0x0800) == 0) {
+                    for (byte b : lfh.rawName.rawName) {
+                        if ((b & 0x80) != 0) { anyNeedsLegacy = true; break; }
+                    }
+                }
+                if (lfh.method == 0) {
+                    BoundedCrcInputStream stored = new BoundedCrcInputStream(
+                        pb, lfh.compSize, lfh.crc32, true, !lfh.hasDataDescriptor);
+                    stored.drainRemaining();
+                    verified.add(consumeAndVerifyEntryBoundary(
+                        pb, lfh, stored.actualCrc(), stored.actualBytesRead(), stored.actualBytesRead()));
+                } else if (lfh.hasDataDescriptor && lfh.compSize == 0) {
+                    InflateCrcInputStream inf = new InflateCrcInputStream(pb, pb, -1, 0, false);
+                    inf.drainAndClose();
+                    verified.add(consumeAndVerifyEntryBoundary(
+                        pb, lfh, inf.actualCrc(), inf.actualCompressedBytes(), inf.actualUncompressedBytes()));
+                } else {
+                    BoundedCrcInputStream rawComp = new BoundedCrcInputStream(pb, lfh.compSize, 0, false, false);
+                    InflateCrcInputStream inf = new InflateCrcInputStream(
+                        rawComp, null, lfh.hasDataDescriptor ? -1 : lfh.uncompSize, lfh.crc32, !lfh.hasDataDescriptor);
+                    inf.drainAndClose();
+                    rawComp.drainRemaining();
+                    verified.add(consumeAndVerifyEntryBoundary(
+                        pb, lfh, inf.actualCrc(), rawComp.actualBytesRead(), inf.actualUncompressedBytes()));
+                }
+            }
+            verifyCentralDirectoryTail(pb, verified);
+        }
+
+        if (!anyNeedsLegacy) return StandardCharsets.UTF_8;
+
+        Charset gb = Charset.isSupported("GB18030") ? Charset.forName("GB18030") : Charset.forName("GBK");
+        Charset sjis = Charset.forName("Shift_JIS");
+        Charset[] candidates = { StandardCharsets.UTF_8, sjis, gb };
+
+        Set<String> requiredNames = new HashSet<>();
+        for (DataProfile.Item item : profile.files.values()) {
+            if (item.required) requiredNames.add(item.name);
+        }
+
+        List<Charset> fullMatches = new ArrayList<>();
+        List<Map<Integer, String>> fullMappings = new ArrayList<>();
+
+        for (Charset cs : candidates) {
+            boolean decodeOk = true;
+            Set<String> matchedReq = new HashSet<>();
+            Map<Integer, String> idxToTarget = new LinkedHashMap<>();
+            Set<String> seenTargets = new HashSet<>();
+            for (int i = 0; i < names.size(); i++) {
+                String decoded;
+                try {
+                    decoded = Normalizer.normalize(names.get(i).decodeWith(cs).replace('\\', '/'), Normalizer.Form.NFC);
+                } catch (CharacterCodingException ex) {
+                    decodeOk = false;
+                    break;
+                }
+                if (decoded.endsWith("/")) continue;
+                DataProfile.Item item = resolveZipPath(decoded);
+                if (item != null) {
+                    if (!seenTargets.add(item.name)) {
+                        decodeOk = false; /* Duplicate target collision under this charset */
+                        break;
+                    }
+                    idxToTarget.put(i, item.name);
+                    if (item.required) matchedReq.add(item.name);
+                }
+            }
+            if (decodeOk && matchedReq.size() == requiredNames.size()) {
+                fullMatches.add(cs);
+                fullMappings.add(idxToTarget);
+            }
+        }
+
+        if (fullMatches.size() == 1) {
+            return fullMatches.get(0);
+        }
+        if (fullMatches.size() > 1) {
+            /* Check if all matching charsets yield the exact same entry->profile mapping (e.g. ASCII required files) */
+            Map<Integer, String> firstMap = fullMappings.get(0);
+            for (int i = 1; i < fullMappings.size(); i++) {
+                if (!firstMap.equals(fullMappings.get(i))) {
+                    throw new IOException("ZIP 文件名编码存在歧义（" + fullMatches.get(0).name() + " 与 "
+                        + fullMatches.get(i).name() + " 映射冲突），请在 profile.json 中显式指定 archive_encoding");
+                }
+            }
+            return fullMatches.get(0);
+        }
+
+        /* No charset satisfied all required files; return the first strictly-decodable charset so normal missing-file error reports clearly */
+        for (Charset cs : candidates) {
+            boolean ok = true;
+            for (RawHeaderName rn : names) {
+                try { rn.decodeWith(cs); } catch (CharacterCodingException ex) { ok = false; break; }
+            }
+            if (ok) return cs;
+        }
+        throw new IOException("无法识别离线数据包内的非 UTF-8 文件名编码");
+    }
+
+    File importArchive(Uri uri) throws Exception {
+        if (profile.files.isEmpty()) {
+            throw new IOException("尚未在 assets/" + profile.profileAsset + " 中配置游戏资源 SHA-256 清单");
+        }
+        Charset resolvedCharset = resolveArchiveCharset(uri);
+        copied = 0;
+        fileIndex = 0;
+        total = profile.requiredBytes();
+        fileCount = profile.files.size();
+        File dir = stage();
+        boolean published = false;
+        try {
+            Set<String> seenRawNormalized = new HashSet<>();
+            Set<String> imported = new HashSet<>();
+            List<VerifiedEntryDigest> verifiedEntries = new ArrayList<>();
+            InputStream raw = context.getContentResolver().openInputStream(uri);
+            if (raw == null) throw new IOException("离线数据包无法读取");
+            try (BufferedInputStream buffered = new BufferedInputStream(unwrapEncryptedPackIfPresent(raw), 262144)) {
+                inspectHeader(buffered);
+                CountingPushbackInputStream pb = new CountingPushbackInputStream(buffered, PUSHBACK_ZIP_BUF);
+                for (;;) {
+                    checkCancelled();
+                    ParsedLfh lfh = readNextLfh(pb);
+                    if (lfh == null) break;
+                    String entryName = Normalizer.normalize(
+                        lfh.rawName.decodeWith(resolvedCharset).replace('\\', '/'), Normalizer.Form.NFC);
+                    while (entryName.startsWith("/")) entryName = entryName.substring(1);
+
+                    if (entryName.equals("gp-save-manifest.json") || entryName.equals("gp-save-backup.txt")
+                            || entryName.endsWith("-save-backup.txt")) {
+                        throw new IOException("所选文件是存档备份 ZIP，请点击「从备份恢复存档」导入");
+                    }
+
+                    boolean isDir = entryName.endsWith("/");
+                    if (!isDir && !seenRawNormalized.add(entryName.toLowerCase(Locale.ROOT))) {
+                        throw new IOException("离线数据包中存在重复或大小写/NFC 冲突条目：" + entryName);
+                    }
+
+                    if (lfh.method != 0 && lfh.method != 8) {
+                        throw new IOException("不支持的 ZIP 压缩算法 (method=" + lfh.method + ")：" + entryName);
+                    }
+
+                    final boolean streamingDeflate = (lfh.method == 8 && lfh.hasDataDescriptor && lfh.compSize == 0);
+                    final BoundedCrcInputStream rawComp = streamingDeflate
+                        ? null
+                        : new BoundedCrcInputStream(
+                            pb, lfh.compSize, lfh.crc32,
+                            lfh.method == 0, lfh.method == 0 && !lfh.hasDataDescriptor);
+                    final InflateCrcInputStream infStream = (lfh.method == 8)
+                        ? new InflateCrcInputStream(
+                            streamingDeflate ? pb : rawComp,
+                            streamingDeflate ? pb : null,
+                            lfh.hasDataDescriptor ? -1 : lfh.uncompSize,
+                            lfh.crc32,
+                            !lfh.hasDataDescriptor)
+                        : null;
+                    final InputStream payloadStream = (lfh.method == 0) ? rawComp : infStream;
+
+                    if (!isDir) {
+                        if (entryName.equals("manifest.json")) {
+                            JSONObject m = new JSONObject(DataProfile.readText(payloadStream, 262144));
+                            String packProfile = m.optString("profile_id");
+                            if (!packProfile.isEmpty() && !profile.id.equals(packProfile)) {
+                                throw new IOException("离线数据包版本不匹配（期望 " + profile.id + "，实际 " + packProfile + "）");
+                            }
+                        } else {
+                            DataProfile.Item item = resolveZipPath(entryName);
+                            if (item != null) {
+                                if (!imported.add(item.name)) {
+                                    throw new IOException("离线数据包中存在别名映射重复的目标文件：" + item.name);
+                                }
+                                fileIndex++;
+                                copy(payloadStream, dir, item, item.required);
+                            }
+                        }
+                    }
+
+                    if (infStream != null) {
+                        infStream.drainAndClose();
+                    }
+                    if (rawComp != null) {
+                        rawComp.drainRemaining();
+                    }
+                    long actualCrc = (lfh.method == 0) ? rawComp.actualCrc() : infStream.actualCrc();
+                    long actualComp = streamingDeflate ? infStream.actualCompressedBytes() : rawComp.actualBytesRead();
+                    long actualUncomp = (lfh.method == 0) ? rawComp.actualBytesRead() : infStream.actualUncompressedBytes();
+                    verifiedEntries.add(consumeAndVerifyEntryBoundary(pb, lfh, actualCrc, actualComp, actualUncomp));
+                }
+                verifyCentralDirectoryTail(pb, verifiedEntries);
+            }
+            File result = publish(dir, imported);
+            published = true;
+            finishImport(dir);
+            return result;
+        } finally {
+            if (!published) deleteOwned(dir, 0);
+        }
+    }
+}
