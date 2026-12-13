@@ -27,6 +27,7 @@ place for traceability; their inclusion does not indicate the tool is shipped.
 | Use | Examples | Distribution boundary |
 | --- | --- | --- |
 | Host translation and checks | Python, Capstone, JDK, C compiler, pkg-config, SDL2, SDL2_ttf | Installed by the developer. No binary SDK or wheels bundled. |
+| Optional local queries | Python MCP SDK and its dependencies, Codex CLI, DeepSeek Harness | Install separately under their own terms. No clients, SDKs or wheels are bundled. |
 | Optional checks | Unicorn, LIEF, pefile | Some tools or checks use these; record skipped checks. |
 | Target integration | Android SDK/NDK, Xcode, SDL2, SDL2_ttf, iconv, minizip, codecs | Supplied and configured by each port. Check exact versions, build options, notices and distribution terms before shipping. |
 

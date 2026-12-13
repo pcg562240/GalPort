@@ -1,5 +1,14 @@
 # GalPort changes
 
+## 0.2.0 · 2026-12-13
+
+- Four [read-only CLI and optional stdio MCP tools](docs/QUERY.md) for
+  snapshot-bound project discovery, public knowledge and paged report views.
+- Shared function catalog validation across three readers. Unknown sizes
+  no longer break the coverage report. Upgrade the readers together.
+- Synthetic samples and tests. No game files or past device reports.
+  Query tools 2.2.0; runtime and scaffold remain at 2.1.7.
+
 ## 0.1.0 · 2026-12-12
 
 First public source release. Original code, templates and documentation

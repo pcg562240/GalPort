@@ -13,7 +13,7 @@ An AI coding assistant is optional.
 | Project generator, runtime sources, mobile shells and test harnesses | Your own permitted inputs, engine bindings, build configuration, fixtures and device access |
 | Import, save recovery, touch and performance contracts | A working game integration, measurements and release approval |
 
-**[v0.1.0](https://github.com/pcg562240/GalPort/releases/tag/v0.1.0)** ·
+**[v0.2.0](https://github.com/pcg562240/GalPort/releases/tag/v0.2.0)** ·
 [MIT](LICENSE.md) for original GalPort code, templates and documentation
 (© 2026 pcg). Keep the notices when copying code into generated projects.
 [Third-party components](THIRD_PARTY_NOTICES.md) retain their own licenses.
@@ -29,7 +29,7 @@ See [mobile setup](docs/PLAYBOOK.md) for compatibility and save checks.
 With Git and Python 3.11 or later:
 
 ```bash
-git clone --depth 1 --branch v0.1.0 https://github.com/pcg562240/GalPort.git
+git clone --depth 1 --branch v0.2.0 https://github.com/pcg562240/GalPort.git
 cd GalPort
 python3 -m venv .venv
 source .venv/bin/activate
@@ -42,6 +42,12 @@ python -B examples/smoke.py
 The demo creates a disposable port from a marker file, checks the generated
 project and verifies that its input was unchanged. It does not run a Windows
 program. For the native host checks see [Setup](docs/SETUP.md).
+
+## Read-only queries
+
+Try the [four CLI and optional MCP queries](docs/QUERY.md) against synthetic reports.
+Look up a symptom, read the source paragraph or page through failing checks.
+Query tools 2.2.0 run separately from the 2.1.7 runtime and scaffold.
 
 ## Start a port
 

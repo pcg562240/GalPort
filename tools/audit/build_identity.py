@@ -32,6 +32,16 @@ import shutil
 import struct
 import subprocess
 import sys
+
+if __package__:
+    from . import function_catalog as fc_contract
+else:
+    # Some verification tools load this file via spec_from_file_location.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import function_catalog as fc_contract
+    finally:
+        sys.path.pop(0)
 import tempfile
 import tomllib
 import zipfile
@@ -981,33 +991,10 @@ def inspect_pe32_module(pe_path: Path, mapped_base: int | None = None, functions
     mod_sha = sha256_bytes(data)
 
     catalog_meta: dict[str, object] | None = None
-    if functions_json is not None and functions_json.is_file():
-        raw_cat = json.loads(functions_json.read_text(encoding="utf-8"))
-        fn_list = raw_cat["functions"] if isinstance(raw_cat, dict) and "functions" in raw_cat else raw_cat
-        if not isinstance(fn_list, list):
-            raise ValueError(f"{functions_json}: invalid functions catalog")
-        # Derive deterministic (module_sha256 + sorted RVA/size) catalog identity
-        rva_entries: list[str] = []
-        for entry in fn_list:
-            if not isinstance(entry, dict):
-                continue
-            raw_va = entry.get("address") or entry.get("va")
-            if isinstance(raw_va, str) and raw_va.strip().lower().startswith("0x"):
-                va_int = int(raw_va.strip(), 16)
-            elif isinstance(entry.get("address_int"), int):
-                va_int = int(entry["address_int"])
-            else:
-                continue
-            rva_int = va_int - effective_base
-            sz_int = int(entry.get("size") or 0)
-            rva_entries.append(f"{rva_int:08X}:{sz_int}")
-        rva_digest = sha256_bytes((mod_sha + "|" + ",".join(sorted(rva_entries))).encode("ascii"))
-        catalog_meta = {
-            "path": functions_json.name,
-            "sha256": sha256_file(functions_json),
-            "module_rva_catalog_sha256": rva_digest,
-            "function_count": len(fn_list),
-        }
+    if functions_json is not None:
+        _, catalog_meta = fc_contract.load(functions_json, image_base=effective_base,
+                                           module_sha256=mod_sha, image_size=size_of_image)
+        catalog_meta["path"] = functions_json.name
 
     return {
         "module_name": pe_path.name,
@@ -1158,6 +1145,7 @@ def build_toolchain_lock(project_root: Path, hub_root: Path | None = None) -> di
         "tools/audit/audit_traps.py",
         "tools/audit/audit_discovery.py",
         "tools/audit/coverage_report.py",
+        "tools/audit/function_catalog.py",
         "tools/audit/analyze_liveness.py",
         "tools/audit/check_host_generic.py",
         "tools/audit/check_perf_baseline.py",
@@ -1276,6 +1264,7 @@ def compute_build_id(
                 "tools/audit/audit_traps.py",
                 "tools/audit/audit_discovery.py",
                 "tools/audit/coverage_report.py",
+                "tools/audit/function_catalog.py",
                 "tools/audit/analyze_liveness.py",
                 "tools/audit/check_host_generic.py",
                 "tools/audit/check_perf_baseline.py",

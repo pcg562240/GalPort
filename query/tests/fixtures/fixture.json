@@ -1,0 +1,11 @@
+{
+  "schema_version": 2,
+  "verification_scope":"harness_selftest_only",
+  "unicorn_oracle_status":"NOT_RUN",
+  "total_fixtures":3,
+  "results":[
+    {"id":"correct","expect_differential_failure":false,"status":"PASS","stages":{"semantic_compare":"MATCH"}},
+    {"id":"counterexample","expect_differential_failure":true,"status":"PASS","stages":{"semantic_compare":"MISMATCH"}},
+    {"id":"unexpected","expect_differential_failure":false,"status":"FAIL","stages":{"semantic_compare":"MISMATCH"},"failure_class":"SEMANTIC_MISMATCH"}
+  ]
+}

@@ -1,16 +1,22 @@
 {
-  "distribution_version": "0.1.0",
+  "distribution_version": "0.2.0",
   "formal_approval": "NOT_RUN",
   "game_execution": "NOT_RUN",
   "host_platform": "darwin-arm64",
   "physical_mobile": "NOT_RUN",
   "python": "3.14.7",
-  "run_id": "galport-0.1.0-759ac22771a7ce98-darwin-arm64",
+  "run_id": "galport-0.2.0-9a0c91fb63de0587-darwin-arm64",
   "scaffold_version": "2.1.7",
   "schema_version": 2,
   "scope": "Synthetic host checks only, before final release-tree verification. No prior game attestations imported.",
   "shared_runtime_version": "2.1.7",
   "tests": {
+    "catalog_and_query": {
+      "passed": 11,
+      "query": "2.2.0",
+      "result": "PASS",
+      "scope": "Public knowledge and synthetic reports; stdio tested separately"
+    },
     "examples/smoke.py": {
       "result": "PASS",
       "scope": "generated files and input baseline"
@@ -89,13 +95,14 @@
     "scaffold/tests/runtime_concurrency_and_present_selftest.c": "7e42d51e333574ccdc234a46b4395f547ba2d951660dab98f8bad964c9c5ecf7",
     "scaffold/tests/win32_parity_selftest.c": "bc3e1654e84602a8e596ed9ddc429f58c717a936a8308324ae1014c0eb5f7f9f",
     "tools/audit/analyze_liveness.py": "32833dfd4b982306ed1c66b97ac1c61b90a0c34d4dd629c79265d3888b39e6ee",
-    "tools/audit/audit_discovery.py": "435ff3e0b0686af64d81b1a12007538256bfba94517ffa65a83efb82dcf9ba40",
+    "tools/audit/audit_discovery.py": "26f8666e399c5bad348b1561691f0fcd344eefabf08bde839ad4436c867340c1",
     "tools/audit/audit_traps.py": "1d3b09cc5e01da73702f827615b8c887521df6b070f8eb43001225a9a819a55d",
-    "tools/audit/build_identity.py": "08b38470cbf9bcf80e92f57aac5d2220fbb9c7f327050b19e57b97bab42933dd",
+    "tools/audit/build_identity.py": "cf25e0184cacbf3cc9f629474c6bd2e1f9707433916f14ca9c67824b2faa68e1",
     "tools/audit/check_backflow_status.py": "040c7ad5f8ddd660609a491d2d42260706512458799fce3dc76c2d01a0d73cde",
     "tools/audit/check_host_generic.py": "510a11f36a5e4ce0aa39615c46cb6408619d87cdc7c10d1bef10f236f4de3078",
     "tools/audit/check_perf_baseline.py": "2aefa8bcda57fec19c450c0228c0eccf43aae141392befc83ce0034b9dc22ce9",
-    "tools/audit/coverage_report.py": "c7fd9622d4a0cefc63f2bc8e1336a62990e4ab33a8f0242c5f4b102c224415e0",
+    "tools/audit/coverage_report.py": "7e2c09345dc3b787bb8ed828778af27685eb06ac5547d542425d33a1ec6654f9",
+    "tools/audit/function_catalog.py": "1ca33ccc1e6f2cc8d26264f54d6b2a9584efe348e48acd9b410ca35e55b46b4b",
     "tools/audit/test_hub_workflow.py": "c060d8fb8e30826b76f6aa68ad37d4bc7475807d7fd608a97dc79b8974bae97d",
     "tools/audit/test_launcher_modes.py": "b23e347d883959a494676910fadc67fb61b8cfdb3a4de635c60ea4113590af07",
     "tools/audit/test_reviewed_fixes.py": "6673b80aada0de3e4935145d15eaaa517996df8f82f34241886e76d7f949e17e",
@@ -107,7 +114,7 @@
     "tools/audit/verify_v215_counterexamples.py": "9564b6c7eeef8f4f5a18267299d534daa682db375c8af138ee8cfd8389711d35",
     "tools/distribution/baseline_guard.py": "3630bc4757430e6c9093b970e768b74b64b1993614f5f22ae4729ca1fb0db4bf",
     "tools/distribution/build_offline_pack.py": "3c1efe6ba6b1a018c9f3e17d3ac72ab10f968a7570c320a55741c38acfe443ed",
-    "tools/init_port_project.py": "f9da1d1b1e9dfb90af3fc09552ea16882f12265daae3a6bfc817bc5684b70fad",
+    "tools/init_port_project.py": "3ba6264154f7b8a1ba2ce2e38a8ee2503ad2d64d32cf8684ef9f9127c6d0a480",
     "tools/mobile/package_ios_ipa.sh": "98a94411f8a4df45622660e307169b589a42ff730d5e102f67a1ccb14c9714d0",
     "tools/mobile/prepare_launcher_assets.py": "09fa4c38afe0230b534140cfeccfbbfce2a497d9e415e63c9a4aec0607b59b48",
     "tools/mobile/sync_mobile_config.py": "177148e3b96b809bcf631e281b444a1c55ae6cffb27be82f2bb8ac6d6b70f553",
@@ -244,10 +251,10 @@
     "tools/pcrecomp/tools/pe/stdcall_argc.py": "f7dcb0a727705966d5d6cbabb9f59e1b82aad7e0c4976d35db674a1feb91ebb9",
     "tools/perf/collect_perf_evidence.py": "3e6ae4b9efa04f984d8f9e0b73a94bb2f3bc72d59fbcc30d2b1240ab8d3915b5",
     "tools/retro.py": "c5939c2f2a0d50602a83e1b29d98df78148690e3ded14bfb023dea33b55951ee",
-    "tools/self_check.sh": "0286a6675e1b7df562c8fbf9e0052933a7b654cfedf9b6beae2e94391e80fab7"
+    "tools/self_check.sh": "2712d5cdd11162704a4a7173164496c90759f89b7be39a8cc690220ff9084ad4"
   },
   "verified_platforms": [
     "darwin-arm64"
   ],
-  "workspace_digest": "759ac22771a7ce9807b0c4ddcdf9f31fbd46b759eb6df2cd416b6944b8dd44ec"
+  "workspace_digest": "9a0c91fb63de0587c050e2b0fc88d81a97ea7f0e645c61eeb5c28b0eabab677f"
 }

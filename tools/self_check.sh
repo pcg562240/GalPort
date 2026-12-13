@@ -1891,6 +1891,7 @@ for doc in README.md CHANGELOG.md docs/PLAYBOOK.md docs/AI_AGENT_BOOTSTRAP.md \
            cases/_TEMPLATE.md cases/001-bootstrap.md cases/002-saves.md cases/003-frame-time.md; do
     test -s "$HUB/$doc"
 done
+(cd "$HUB" && python3 -B -m unittest query.tests.test_catalog query.tests.test_query -v)
 python3 -B "$HUB/scripts/verify_public.py"
 echo "ok    all hub documents & evidence-bound backflow status tracker verified"
 echo "=== ALL HUB SELF-CHECKS PASSED (host=$HOST_SUMMARY, platform=$HOST_PLATFORM, real_pcrecomp=PASS, unicorn_oracle=$UNICORN_STATUS, mobile_device_runtime=NOT_RUN) ==="

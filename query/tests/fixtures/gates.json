@@ -1,0 +1,20 @@
+{
+  "schema_version": 2,
+  "gate_mode": "bootstrap",
+  "test_kind": "bootstrap",
+  "project_id": "demo",
+  "build_inputs_id": "demo-build",
+  "build_id": "demo-build",
+  "run_id": "sample-1",
+  "platform": "android-arm64",
+  "release_ready": false,
+  "gates": [
+    {"id":"host_probe","status":"PASS","exit_code":0},
+    {"id":"package","status":"FAIL","exit_code":1},
+    {"id":"unavailable","status":"NOT_APPLICABLE","exit_code":null},
+    {"id":"device_install","status":"NOT_RUN","exit_code":null},
+    {"id":"device_runtime","status":"NOT_RUN","exit_code":null},
+    {"id":"device_perf","status":"NOT_RUN","exit_code":null},
+    {"id":"regression","status":"FAIL","exit_code":2}
+  ]
+}

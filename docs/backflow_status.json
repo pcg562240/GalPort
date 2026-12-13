@@ -18,12 +18,36 @@
       "hub_files_sha256": {
         "scaffold/templates/test_runtime.template.sh": "edb7eabf8264387317e50d5a2ebe33c391cbd57bcf470b92d093f350b705fefc",
         "tools/audit/check_backflow_status.py": "040c7ad5f8ddd660609a491d2d42260706512458799fce3dc76c2d01a0d73cde",
-        "tools/init_port_project.py": "f9da1d1b1e9dfb90af3fc09552ea16882f12265daae3a6bfc817bc5684b70fad",
+        "tools/init_port_project.py": "3ba6264154f7b8a1ba2ce2e38a8ee2503ad2d64d32cf8684ef9f9127c6d0a480",
         "tools/retro.py": "c5939c2f2a0d50602a83e1b29d98df78148690e3ded14bfb023dea33b55951ee"
       },
       "id": "portable-setup",
       "pending_migration_projects": [],
       "regression_test": "tools/audit/test_hub_workflow.py",
+      "scaffold_version": "2.1.7",
+      "status": "generated_template_verified",
+      "verification_run_ref": "public_host",
+      "verified_platforms": [
+        "darwin-arm64"
+      ]
+    },
+    {
+      "device_verified": "NOT_RUN",
+      "hub_files": [
+        "tools/audit/function_catalog.py",
+        "tools/audit/audit_discovery.py",
+        "tools/audit/build_identity.py",
+        "tools/audit/coverage_report.py"
+      ],
+      "hub_files_sha256": {
+        "tools/audit/audit_discovery.py": "26f8666e399c5bad348b1561691f0fcd344eefabf08bde839ad4436c867340c1",
+        "tools/audit/build_identity.py": "cf25e0184cacbf3cc9f629474c6bd2e1f9707433916f14ca9c67824b2faa68e1",
+        "tools/audit/coverage_report.py": "7e2c09345dc3b787bb8ed828778af27685eb06ac5547d542425d33a1ec6654f9",
+        "tools/audit/function_catalog.py": "1ca33ccc1e6f2cc8d26264f54d6b2a9584efe348e48acd9b410ca35e55b46b4b"
+      },
+      "id": "catalog-contract",
+      "pending_migration_projects": [],
+      "regression_test": "query/tests/test_catalog.py",
       "scaffold_version": "2.1.7",
       "status": "generated_template_verified",
       "verification_run_ref": "public_host",
@@ -118,10 +142,10 @@
   "verification_runs": {
     "public_host": {
       "evidence_file": "docs/evidence/public_host.json",
-      "evidence_sha256": "073294981456669e6352da683af19df5cbbeac60d8dca976d5650b57dcff063c",
+      "evidence_sha256": "c64fe1e4bf70e5d72dc478dd791e2f61b7107b5bde9ffbc1a6344dae745a9a48",
       "host_platform": "darwin-arm64",
-      "run_id": "galport-0.1.0-759ac22771a7ce98-darwin-arm64"
+      "run_id": "galport-0.2.0-9a0c91fb63de0587-darwin-arm64"
     }
   },
-  "workspace_digest": "759ac22771a7ce9807b0c4ddcdf9f31fbd46b759eb6df2cd416b6944b8dd44ec"
+  "workspace_digest": "9a0c91fb63de0587c050e2b0fc88d81a97ea7f0e645c61eeb5c28b0eabab677f"
 }

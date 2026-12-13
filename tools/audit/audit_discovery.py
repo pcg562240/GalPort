@@ -17,6 +17,16 @@ import re
 import struct
 import sys
 
+if __package__:
+    from . import function_catalog as fc_contract
+else:
+    # Some verification tools load this file via spec_from_file_location.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import function_catalog as fc_contract
+    finally:
+        sys.path.pop(0)
+
 try:
     from capstone import CS_ARCH_X86, CS_MODE_32, Cs
 except ImportError as exc:  # pragma: no cover
@@ -45,6 +55,7 @@ class PESection:
 @dataclass(frozen=True)
 class PE32Info:
     image_base: int
+    image_size: int
     entry_rva: int
     sections: list[PESection]
 
@@ -60,7 +71,7 @@ def parse_pe32(pe_bytes: bytes) -> PE32Info:
     if machine != 0x014C:
         raise ValueError(f"Expected 32-bit x86 PE (machine 0x014C), got 0x{machine:04X}")
     opt_off = coff_off + 20
-    if opt_size < 0x24 or opt_off + opt_size > len(pe_bytes):
+    if opt_size < 0x3C or opt_off + opt_size > len(pe_bytes):
         raise ValueError("Truncated PE optional header")
     magic = struct.unpack_from("<H", pe_bytes, opt_off)[0]
     if magic != 0x010B:
@@ -68,6 +79,7 @@ def parse_pe32(pe_bytes: bytes) -> PE32Info:
     entry_rva = struct.unpack_from("<I", pe_bytes, opt_off + 16)[0]
     image_base = struct.unpack_from("<I", pe_bytes, opt_off + 28)[0]
 
+    image_size = struct.unpack_from("<I", pe_bytes, opt_off + 56)[0]
     sec_off = opt_off + opt_size
     sections: list[PESection] = []
     for i in range(num_sections):
@@ -77,7 +89,7 @@ def parse_pe32(pe_bytes: bytes) -> PE32Info:
         raw_name = pe_bytes[off : off + 8].split(b"\x00", 1)[0].decode("ascii", errors="replace")
         vsize, vaddr, rsize, roff, _, _, _, _, chars = struct.unpack_from("<IIIIIIHHI", pe_bytes, off + 8)
         sections.append(PESection(raw_name, vsize, vaddr, rsize, roff, chars))
-    return PE32Info(image_base=image_base, entry_rva=entry_rva, sections=sections)
+    return PE32Info(image_base=image_base, image_size=image_size, entry_rva=entry_rva, sections=sections)
 
 
 def load_dispatch_addrs(dispatch_c: Path) -> set[int]:
@@ -85,23 +97,11 @@ def load_dispatch_addrs(dispatch_c: Path) -> set[int]:
 
 
 def parse_func_address(entry: dict) -> int:
-    if not isinstance(entry, dict):
-        raise ValueError(f"Expected function entry object, got {type(entry).__name__}")
-    if "address_int" in entry:
-        return int(entry["address_int"])
-    addr = entry.get("address") if "address" in entry else entry.get("va")
-    if addr is None:
-        raise KeyError("Function entry must contain 'address', 'address_int', or 'va'")
-    return int(addr, 16) if isinstance(addr, str) else int(addr)
+    return fc_contract.address(entry)
 
 
 def load_functions_catalog(functions_json: Path) -> list[dict]:
-    raw = json.loads(functions_json.read_text(encoding="utf-8"))
-    if isinstance(raw, list):
-        return raw
-    if isinstance(raw, dict) and isinstance(raw.get("functions"), list):
-        return raw["functions"]
-    raise ValueError(f"Invalid functions catalog schema in {functions_json}: expected list or dict with 'functions' list")
+    return list(fc_contract.load(functions_json)[0].values())
 
 
 def scan_lifted_max_vas(gen_dir: Path, shard_glob: str = "recomp_*.c") -> dict[int, int]:
@@ -153,7 +153,9 @@ def audit_one(
         off = text_raw + (va - text_va)
         return pe_bytes[off : off + n]
 
-    funcs = load_functions_catalog(functions_json)
+    normalized, provenance = fc_contract.load(
+        functions_json, image_base=base, image_size=info.image_size, module_sha256=fc_contract.sha(pe_bytes))
+    funcs = list(normalized.values())
     dispatch_addrs = load_dispatch_addrs(dispatch_c)
     catalog_addrs = {parse_func_address(f) for f in funcs}
 
@@ -168,7 +170,7 @@ def audit_one(
     for f in funcs:
         f_addr = parse_func_address(f)
         raw_sz = int(f.get("size", 0))
-        if raw_sz <= 0 and lifted_max_vas is not None and text_va <= f_addr < text_end:
+        if "size" not in f and lifted_max_vas is not None and text_va <= f_addr < text_end:
             cap_end = next_start.get(f_addr, text_end)
             max_v = min(lifted_max_vas.get(f_addr, f_addr), max(f_addr, cap_end - 1))
             last_len = 1
@@ -274,6 +276,7 @@ def audit_one(
         "text_va": f"0x{text_va:08X}",
         "text_size_bytes": text_size,
         "catalog_functions": len(catalog_addrs),
+        "catalog_provenance": provenance,
         "dispatch_functions": len(dispatch_addrs),
         "covered_bytes": covered_bytes,
         "text_coverage_pct": round(100.0 * covered_bytes / text_size, 2) if text_size else 0.0,

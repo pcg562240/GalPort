@@ -981,6 +981,7 @@ def main() -> int:
         "tools/audit/audit_traps.py",
         "tools/audit/audit_discovery.py",
         "tools/audit/coverage_report.py",
+        "tools/audit/function_catalog.py",
         "tools/audit/analyze_liveness.py",
         "tools/audit/check_host_generic.py",
         "tools/audit/check_perf_baseline.py",

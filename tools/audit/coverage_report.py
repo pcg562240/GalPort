@@ -30,6 +30,16 @@ from pathlib import Path
 import re
 import sys
 
+if __package__:
+    from . import function_catalog as fc_contract
+else:
+    # Some verification tools load this file via spec_from_file_location.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import function_catalog as fc_contract
+    finally:
+        sys.path.pop(0)
+
 KNOWN_SCHEMA_VERSIONS = {1, 2}
 RE_HEX_VA = re.compile(r"^0[xX][0-9A-Fa-f]{1,8}$")
 RE_SUB_FN = re.compile(r"^sub_([0-9A-Fa-f]{8})$")
@@ -88,65 +98,22 @@ def parse_hex_va_str(raw: object, field: str, src: Path, *, allow_zero: bool = F
 
 
 def normalize_catalog_va(entry: object, idx: int, src: Path) -> str:
-    if not isinstance(entry, dict):
-        raise ContractError(f"{src}: catalog entry #{idx} must be an object, got {type(entry).__name__}")
-    val: int | None = None
-    for key in ("address", "va"):
-        if key in entry:
-            v = parse_hex_va_str(entry[key], f"functions[{idx}].{key}", src)
-            iv = int(v, 16)
-            if val is not None and val != iv:
-                raise ContractError(f"{src}: catalog entry #{idx} has conflicting 'address' and 'va'")
-            val = iv
-    if "address_int" in entry:
-        iv = require_nonneg_int(entry["address_int"], f"functions[{idx}].address_int", src, min_value=1)
-        if iv > 0xFFFFFFFF:
-            raise ContractError(f"{src}: functions[{idx}].address_int exceeds 32-bit VA space: {iv}")
-        if val is not None and val != iv:
-            raise ContractError(f"{src}: catalog entry #{idx} has conflicting hex VA and address_int")
-        val = iv
-    if val is None:
-        raise ContractError(f"{src}: catalog entry #{idx} missing 'address', 'va', or 'address_int'")
-    return f"0x{val:08X}"
+    try:
+        return f"0x{fc_contract.address(entry):08X}"
+    except ValueError as exc:
+        raise ContractError(f"{src}: catalog entry #{idx}: {exc}") from exc
+
+
+def _catalog(path, **context):
+    try:
+        return fc_contract.load(path, **context)
+    except (ValueError, OSError) as exc:
+        raise ContractError(f"{path}: {exc}") from exc
 
 
 def load_funcs_catalog(functions_json: Path) -> tuple[dict[str, dict], str | None, str | None]:
-    raw = load_json_strict(functions_json)
-    catalog_build_id: str | None = None
-    catalog_mod_sha: str | None = None
-    if isinstance(raw, dict):
-        check_schema_version(raw, functions_json)
-        if "build_id" in raw and raw["build_id"] is not None:
-            if not isinstance(raw["build_id"], str) or not raw["build_id"].strip():
-                raise ContractError(f"{functions_json}: 'build_id' must be a non-empty string")
-            catalog_build_id = raw["build_id"].strip()
-        if "module_sha256" in raw and raw["module_sha256"] is not None:
-            ms = str(raw["module_sha256"]).strip().lower()
-            if not RE_HEX64.fullmatch(ms) or ms == ("0" * 64):
-                raise ContractError(f"{functions_json}: invalid 'module_sha256'")
-            catalog_mod_sha = ms
-        items = raw.get("functions")
-        if not isinstance(items, list):
-            raise ContractError(f"{functions_json}: dictionary catalog must contain a 'functions' list")
-    elif isinstance(raw, list):
-        items = raw
-    else:
-        raise ContractError(f"{functions_json}: expected list or dict with 'functions' list")
-
-    if not items:
-        raise ContractError(f"{functions_json}: function catalog cannot be empty")
-
-    funcs: dict[str, dict] = {}
-    for idx, f in enumerate(items):
-        va = normalize_catalog_va(f, idx, functions_json)
-        if va in funcs:
-            raise ContractError(f"{functions_json}: duplicate function entry {va} in catalog")
-        if "size" in f and f["size"] is not None:
-            require_nonneg_int(f["size"], f"functions[{idx}].size", functions_json, min_value=0)
-        if "num_instructions" in f and f["num_instructions"] is not None:
-            require_nonneg_int(f["num_instructions"], f"functions[{idx}].num_instructions", functions_json, min_value=0)
-        funcs[va] = f
-    return funcs, catalog_build_id, catalog_mod_sha
+    funcs, meta = _catalog(functions_json)
+    return funcs, meta["build_id"], meta["module_sha256"]
 
 
 def load_modules_index(modules_json: Path, functions_json: Path | None = None) -> dict[str, dict]:
@@ -170,7 +137,10 @@ def load_modules_index(modules_json: Path, functions_json: Path | None = None) -
             has_any_cat_binding = True
             if want_cat_sha and fc.get("sha256") == want_cat_sha:
                 catalog_sha_matches += 1
+        if sha in by_sha:
+            raise ContractError(f"{modules_json}: duplicate module SHA; ambiguous mapping")
         by_sha[sha] = {
+            "catalog_sha256": fc.get("sha256") if isinstance(fc, dict) else None,
             "module_name": m.get("module_name", f"mod_{idx}"),
             "sha256": sha,
             "mapped_base": mbase,
@@ -410,7 +380,19 @@ def analyze_target(
     if not cov_files:
         raise ContractError(f"Target '{label}': no coverage files supplied")
 
-    funcs, catalog_bid, catalog_mod_sha = load_funcs_catalog(functions_json)
+    context = {}
+    if modules_by_sha:
+        raw_hash = sha256_file(functions_json)
+        matches = [m for m in modules_by_sha.values() if m.get("catalog_sha256") == raw_hash]
+        if len(matches) > 1:
+            raise ContractError("ambiguous module for catalog")
+        if matches:
+            m = matches[0]
+            context = dict(image_base=m["mapped_base"], module_sha256=m["sha256"], image_size=m["size_of_image"])
+    funcs, provenance = _catalog(functions_json, module_index=modules_by_sha, **context)
+    if modules_by_sha and provenance["sha256"] != raw_hash:
+        raise ContractError("catalog changed while loading")
+    catalog_bid, catalog_mod_sha = provenance["build_id"], provenance["module_sha256"]
     if catalog_bid is not None and expected_build_id is not None and catalog_bid != expected_build_id:
         raise ContractError(
             f"{functions_json}: catalog build_id '{catalog_bid}' != expected '{expected_build_id}'"
@@ -675,7 +657,7 @@ def analyze_target(
             "va": va,
             "name": f"sub_{va[2:]}",
             "calls": calls,
-            "size_bytes": int(meta.get("size", 0)),
+            "size_bytes": meta.get("size"),
             "num_instructions": int(meta.get("num_instructions", 0)),
             "is_thunk": bool(meta.get("is_thunk", False)),
             "share_of_counted_calls_pct": round(100.0 * calls / total_counted_calls, 2),
@@ -688,7 +670,8 @@ def analyze_target(
         "target": label,
         "build_id": verified_build_id,
         "build_id_verified": verified_build_id is not None,
-        "functions_catalog_sha256": sha256_file(functions_json),
+        "functions_catalog_sha256": provenance["sha256"],
+        "catalog_provenance": provenance,
         "run_ids": run_ids,
         "coverage_granularity": "function_entry_associated_span_union",
         "call_counts_complete": all_counts_complete,
@@ -862,8 +845,9 @@ def main() -> int:
         if rep["top_hot_functions"]:
             print(f"      Top 10 hot functions ({rep['target']}):")
             for h in rep["top_hot_functions"][:10]:
+                size = "unknown" if h["size_bytes"] is None else f"{h['size_bytes']:4d}B"
                 print(
-                    f"        {h['name']}  calls={h['calls']:10d}  size={h['size_bytes']:4d}B  "
+                    f"        {h['name']}  calls={h['calls']:10d}  size={size}  "
                     f"insns={h['num_instructions']:4d}  thunk={int(h['is_thunk'])}"
                 )
         if rep["trap_site_hits"] and not args.allow_unimpl_exec:
